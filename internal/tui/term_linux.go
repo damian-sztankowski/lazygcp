@@ -19,6 +19,12 @@ type termiosState struct {
 	termios syscall.Termios
 }
 
+func isInteractiveConsole() bool {
+	var orig syscall.Termios
+	_, _, errno := syscall.Syscall6(syscall.SYS_IOCTL, os.Stdout.Fd(), uintptr(tcgets), uintptr(unsafe.Pointer(&orig)), 0, 0, 0)
+	return errno == 0
+}
+
 func notifySignals(sigCh chan<- os.Signal) {
 	signal.Notify(sigCh, syscall.SIGWINCH, syscall.SIGINT, syscall.SIGTERM)
 }

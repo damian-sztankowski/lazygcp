@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/damian-sztankowski/lazygcp/internal/gcp"
 	"github.com/damian-sztankowski/lazygcp/internal/tui"
@@ -24,8 +25,31 @@ func main() {
 	}
 
 	overrideProject := getFlagValue(args, "--project", "-p")
+	tfDir := getFlagValue(args, "--tf-dir", "")
+	if tfDir == "" {
+		tfDir = "."
+	}
 	useDemo := hasFlag(args, "--demo")
 	isSnapshot := hasFlag(args, "--snapshot")
+
+	gateOpts := gcp.DefaultWriteGateOptions()
+	if hasFlag(args, "--read-only") || hasFlag(args, "--ro") {
+		gateOpts.StrictReadOnly = true
+	}
+	if hasFlag(args, "--allow-prod-writes") {
+		gateOpts.AllowProdWrites = true
+	}
+	if ttlRaw := getFlagValue(args, "--break-glass-ttl", ""); ttlRaw != "" {
+		if parsed, parseErr := time.ParseDuration(ttlRaw); parseErr == nil && parsed > 0 {
+			gateOpts.BreakGlassTTL = parsed
+		}
+	}
+
+	fetchOpts := gcp.FetchOptions{
+		OverrideProject: overrideProject,
+		TFDir:           tfDir,
+		GateOpts:        gateOpts,
+	}
 
 	var (
 		state *gcp.ProjectState
@@ -35,15 +59,18 @@ func main() {
 	if isSnapshot {
 		if useDemo {
 			proj, acct := gcp.TryDetectGcloudProject()
-			state = gcp.BuildMockState(proj, acct)
+			if overrideProject != "" {
+				proj = overrideProject
+			}
+			state = gcp.BuildMockStateWithOptions(proj, acct, fetchOpts)
 		} else {
-			state, err = gcp.FetchLiveProjectState(overrideProject)
+			state, err = gcp.FetchLiveProjectStateWithOptions(fetchOpts)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "⚠️  Live GCP connection warning: %v\n", err)
 			}
 		}
 	} else {
-		state, err = tui.BootWithAnimation(overrideProject, useDemo)
+		state, err = tui.BootWithAnimationOptions(fetchOpts, useDemo)
 		if err != nil && state == nil {
 			fmt.Print("\x1b[?25h\x1b[?1049l")
 			fmt.Fprintf(os.Stderr, "⚠️  Live GCP connection warning: %v\n", err)
@@ -54,8 +81,14 @@ func main() {
 	app := tui.NewApp(state)
 
 	if !useDemo && state != nil {
-		app.StatusBanner = fmt.Sprintf("LIVE GCP REST API: Project '%s' (%d resources). [1-9] Modules, [s] Live SSH, [P] Project, [t] 1:1 Terraform, [?] Help.",
-			state.ProjectID, len(state.Resources))
+		gateStatus := "WRITABLE"
+		if locked, strictRO, _, _, _, _ := state.WriteGate.StatusSnapshot(); strictRO {
+			gateStatus = "STRICT READ-ONLY"
+		} else if locked {
+			gateStatus = "PROD UNWRITABLE"
+		}
+		app.StatusBanner = fmt.Sprintf("LIVE GCP: '%s' (%d res | Gate: %s). [0] Cross-Correlate, [1-9] Modules, [c] TF↔VPC-SC↔IAM↔Cost, [G/L/U] Gate, [?] Help.",
+			state.ProjectID, len(state.Resources), gateStatus)
 	}
 
 	if len(args) > 0 {
@@ -120,6 +153,9 @@ func selectCategoryByArg(app *tui.App, arg string) {
 		app.ActiveCat = gcp.CatFinOps
 	case "rewind", "diff", "audit", "9":
 		app.ActiveCat = gcp.CatTimeMachine
+	case "corr", "correlate", "matrix", "graph", "mesh", "vpcsc", "vpc-sc", "0":
+		app.ActiveCat = gcp.CatCrossCorrelation
+		app.InspectorTab = tui.TabCorrelation
 	}
 }
 
@@ -145,53 +181,61 @@ func printExtendedHelp() {
 
 %sCORE COMMANDS & DIRECT MODULE LAUNCHERS%s
   %slazygcp%s                     Launch interactive TUI connected to your active gcloud project
+  %slazygcp corr%s                Boot directly into Module [0] Cross-Correlation Matrix (TF ↔ VPC-SC ↔ IAM ↔ Cost)
   %slazygcp run%s                 Boot directly into Module [1] Cloud Run & Functions
   %slazygcp iam%s                 Boot directly into Module [2] Live Project IAM & Security Assessment
   %slazygcp gke%s                 Boot directly into Module [3] GKE Clusters & Compute VMs (Inline SSH)
   %slazygcp sql%s                 Boot directly into Module [4] Cloud SQL & GCS Storage Buckets
   %slazygcp sec%s                 Boot directly into Module [5] Secret Manager & KMS Vault
-  %slazygcp net%s                 Boot directly into Module [6] VPC Networks, NAT & Firewalls
+  %slazygcp net%s                 Boot directly into Module [6] VPC Networks, Firewalls & VPC-SC Perimeters
   %slazygcp ai%s                  Boot directly into Module [7] Vertex AI & Enabled GenAI APIs
   %slazygcp cost%s                Boot directly into Module [8] Cloud Billing & FinOps Waste Radar
   %slazygcp rewind%s              Boot directly into Module [9] Cloud Audit Time-Machine (git-diff view)
 
 %sFLAGS%s
   %s-p, --project <PROJECT_ID>%s  Override the active gcloud project and query <PROJECT_ID>
+  %s--tf-dir <PATH>%s             Local directory to scan terraform.tfstate & *.tf files for live IaC drift correlation
+  %s--read-only, --ro%s           Enforce immutable Read-Only / Unwritable mode across ALL GCP services (no break-glass)
+  %s--allow-prod-writes%s         Disable auto-locking on detected prod projects (still prompts [y/N] confirmation)
+  %s--break-glass-ttl <DUR>%s     Duration for break-glass emergency prod unlock (default: 5m, e.g. 10m)
   %s--demo%s                      Launch in offline simulation mode with realistic production incidents
                               (great for live stage demos, workshops, or testing without credentials)
   %s--snapshot [MODULE]%s         Render a single non-interactive ANSI dashboard frame to stdout and exit
   %s-h, --help%s                  Show this extended reference manual with examples
   %s-v, --version%s               Print lazygcp version
 
-%sTHE 9 INTERACTIVE COCKPIT MODULES (KEYS 1-9 OR :COMMAND)%s
+%sTHE 10 INTERACTIVE COCKPIT MODULES (KEYS 0-9 OR :COMMAND)%s
+  %s[0] :corr%s   Cross-Correlation       Unified Terraform ↔ VPC-SC ↔ IAM ↔ Cost Matrix & Toxic Combinations
   %s[1] :run%s    Cloud Run & Functions   Revisions, traffic splits, YAML [y], shell [s] & secret scan
   %s[2] :iam%s    IAM Policies & Roles    Live project IAM bindings, Service Accounts, blast-radius & fix [f]
   %s[3] :gke%s    GKE & Compute VMs       Explicit VM power states, inline PTY SSH [s] & GKE telemetry
   %s[4] :sql%s    Cloud SQL & Storage     Inline SQL query prompt [e], GCS file browser [e] & SQL Proxy [p]
-  %s[5] :sec%s    Secrets & KMS Vault     Secret Manager versions, creation timestamps & live unmask [x]
-  %s[6] :net%s    VPC, NAT & Firewalls    VPC firewall rules, 1-key emergency block [b] & 0.0.0.0/0 checks
+  %s[5] :sec%s    Secrets & KMS Vault     Secret Manager versions, creation timestamps & gated unmask [x]
+  %s[6] :net%s    VPC, FW & VPC-SC        VPC firewall rules, VPC-SC Service Perimeters, block [b] & 0.0.0.0/0 checks
   %s[7] :ai%s     Vertex AI & GenAI       Enabled Vertex AI / Gemini APIs, token burn & Model Armor checks
   %s[8] :cost%s   FinOps & Cloud Billing  Cloud Billing API v1 burn rate, service spend bars & idle waste
   %s[9] :diff%s   Audit Time-Machine      Live cloudaudit.googleapis.com stream formatted as git diffs
 
 %s1-KEYSTROKE ENGINEER ACTIONS (INSIDE TUI)%s
-  %sP (Shift+p)%s   Open Interactive GCP Project Switcher Modal (search & switch projects live)
+  %s0 / c%s         Open Cross-Correlation Matrix [0] / Jump to [c] TF↔VPC-SC↔IAM↔Cost tab on any resource
+  %sG / L / U%s     Universal Prod Unwritable Gate: [G] Policy & Audit, [L] Lock All Writes, [U] Break-Glass Unlock
+  %sP (Shift+p)%s   Open Interactive GCP Project Switcher Modal (auto re-locks prod gate on switch)
   %sR (Shift+r)%s   Force immediate live refresh from Google Cloud HTTP/2 REST APIs
-  %ss / Enter%s     Open Embedded Inline POSIX PTY SSH / Shell Terminal (running VMs, GKE, SQL, GCS)
+  %ss / Enter%s     Open Embedded Inline POSIX PTY SSH / Shell Terminal (gated in prod across all services)
   %sCtrl+F / Esc%s  Toggle Full-Height SSH Terminal view / Detach back to table navigation
-  %sb%s             Immediately Block / Quarantine an exposed VPC Firewall Rule (Module 6)
-  %sr%s             Cloud Run traffic rollback / Audit diff rollback (opens [y/N] Safety Modal)
-  %sf%s             Apply IAM Least-Privilege & FinOps remediation (opens [y/N] Safety Modal)
-  %st / w%s         View 1:1 Reverse-Engineered Terraform HCL / Write .tf file to disk
-  %sx%s             Fetch & unmask live Secret Manager payload (prompts [y/N] before API call)
+  %sb%s             Immediately Block / Quarantine an exposed VPC Firewall Rule (Module 6, gated in prod)
+  %sr%s             Cloud Run traffic rollback / Audit diff rollback (gated in prod)
+  %sf%s             Apply IAM Least-Privilege & FinOps remediation (gated in prod)
+  %st / w%s         View / Export 1:1 Terraform HCL or Unified 4-Axis Patch (.tf local write — always allowed)
+  %sx%s             Fetch & unmask live Secret Manager payload (gated in prod)
   %s?%s             Open interactive 3-page Extended Help Modal inside the TUI
 
 %sPRACTICAL EXAMPLES%s
-  %s# 1. Inspect your live active GCP project in the interactive terminal cockpit%s
-  $ lazygcp
+  %s# 1. Inspect your live active GCP project in strict immutable read-only mode across ALL services%s
+  $ lazygcp --read-only
 
-  %s# 2. Assess live IAM Policies, Roles & Security Posture on a specific GCP project%s
-  $ lazygcp iam -p my-production-gcp-project
+  %s# 2. Cross-correlate Terraform drift ↔ VPC-SC ↔ IAM ↔ Cost against your local IaC repo%s
+  $ lazygcp corr -p my-production-gcp-project --tf-dir ./infra
 
   %s# 3. Inspect GKE & Compute VMs and open an inline SSH session%s
   $ lazygcp gke -p my-production-gcp-project
@@ -199,15 +243,15 @@ func printExtendedHelp() {
   %s# 4. Inspect recent Cloud Audit Log changes (who changed what in the last few hours)%s
   $ lazygcp rewind -p my-production-gcp-project
 
-  %s# 5. Launch offline demo mode%s
+  %s# 5. Launch offline demo mode (demonstrates Prod Unwritable Gate + 4-Axis Cross-Correlation)%s
   $ lazygcp --demo
 `,
 		c, r, c, version, r, c, r,
 		y, r, c, r, g, r, g, r, c, r,
 		y, r, c, r,
-		y, r, g, r, g, r, g, r, g, r, g, r, g, r, g, r, g, r, g, r, g, r,
-		y, r, c, r, c, r, c, r, c, r, c, r,
+		y, r, g, r, g, r, g, r, g, r, g, r, g, r, g, r, g, r, g, r, g, r, g, r,
 		y, r, c, r, c, r, c, r, c, r, c, r, c, r, c, r, c, r, c, r,
-		y, r, y, r, y, r, g, r, g, r, c, r, g, r, g, r, c, r, y, r, y, r,
+		y, r, c, r, c, r, c, r, c, r, c, r, c, r, c, r, c, r, c, r, c, r,
+		y, r, y, r, y, r, y, r, y, r, g, r, g, r, c, r, g, r, g, r, c, r, y, r, y, r,
 		y, r, gr, r, gr, r, gr, r, gr, r, gr, r)
 }

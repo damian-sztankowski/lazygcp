@@ -22,48 +22,77 @@ const (
 	TabTopology
 	TabTerraform
 	TabLogsAI
+	TabCorrelation
 )
 
 type App struct {
-	State             *gcp.ProjectState
-	Width             int
-	Height            int
-	ActiveCat         gcp.ResourceCategory
-	SelectedIdx       int
-	TableOffset       int
-	InspectorTab      InspectorSubTab
-	InspectorScroll   int
-	FocusPane         int
-	FilterMode        bool
-	FilterQuery       string
-	CommandMode       bool
-	CommandQuery      string
-	ShowHelpModal     bool
-	HelpPage          int
-	ShowProjectModal  bool
-	ProjectModalIdx   int
-	ProjectFilter     string
-	ShowSSHModal      bool
-	SSHModalIdx       int
-	SSHModalPromptIAP bool
-	ConfirmModal      bool
-	ConfirmTitle      string
-	ConfirmCommand    string
-	ConfirmKind       string // "exec", "tunnel", "secret", "block"
-	InlineTermActive  bool
-	TermFullscreen    bool
-	PTYSessions       map[string]*PTYSession
-	PTYNotifyCh       chan struct{}
-	ShowFullAuditJSON bool
-	UnmaskSecrets     bool
-	StatusBanner      string
-	StreamCounter     int
-	ProjectIdx        int
+	State                *gcp.ProjectState
+	GateOpts             gcp.WriteGateOptions
+	TFDir                string
+	Width                int
+	Height               int
+	ActiveCat            gcp.ResourceCategory
+	SelectedIdx          int
+	TableOffset          int
+	InspectorTab         InspectorSubTab
+	InspectorScroll      int
+	FocusPane            int
+	FilterMode           bool
+	FilterQuery          string
+	CommandMode          bool
+	CommandQuery         string
+	ShowHelpModal        bool
+	HelpPage             int
+	ShowProjectModal     bool
+	ProjectModalIdx      int
+	ProjectFilter        string
+	ShowSSHModal         bool
+	SSHModalIdx          int
+	SSHModalPromptIAP    bool
+	ConfirmModal         bool
+	ConfirmTitle         string
+	ConfirmCommand       string
+	ConfirmKind          string // "exec", "tunnel", "secret", "block"
+	PendingConfirmAction gcp.WriteAction
+	ShowGateBlockedModal bool
+	BlockedAction        gcp.WriteAction
+	BlockedDecision      gcp.GateDecision
+	ShowBreakGlassModal  bool
+	BreakGlassInput      string
+	BreakGlassReason     string
+	BreakGlassFocus      int // 0=ProjectID confirmation, 1=Incident/Ticket reason
+	BreakGlassError      string
+	ShowGatePolicyModal  bool
+	InlineTermActive     bool
+	TermFullscreen       bool
+	PTYSessions          map[string]*PTYSession
+	PTYNotifyCh          chan struct{}
+	ShowFullAuditJSON    bool
+	UnmaskSecrets        bool
+	StatusBanner         string
+	StreamCounter        int
+	ProjectIdx           int
 }
 
 func NewApp(state *gcp.ProjectState) *App {
+	gateOpts := gcp.DefaultWriteGateOptions()
+	tfDir := "."
+	if state != nil {
+		if state.TFDir != "" {
+			tfDir = state.TFDir
+		}
+		if state.WriteGate != nil {
+			gateOpts.StrictReadOnly = state.WriteGate.StrictReadOnly
+			gateOpts.AllowProdWrites = !state.WriteGate.AutoProdLock
+			gateOpts.BreakGlassTTL = state.WriteGate.BreakGlassTTL
+		} else {
+			state.WriteGate = gcp.NewWriteGateState(state.ProjectID, state.ActiveAccount, state.ProjectLabels, gateOpts)
+		}
+	}
 	app := &App{
 		State:        state,
+		GateOpts:     gateOpts,
+		TFDir:        tfDir,
 		Width:        110,
 		Height:       30,
 		ActiveCat:    gcp.CatCloudRun,
@@ -72,10 +101,15 @@ func NewApp(state *gcp.ProjectState) *App {
 		FocusPane:    1,
 		PTYSessions:  make(map[string]*PTYSession),
 		PTYNotifyCh:  make(chan struct{}, 16),
-		StatusBanner: "lazygcp ready! [1-9] Modules, [s] Live SSH Terminal, [P] Choose Project, [t] 1:1 Terraform, [b] Block FW, [?] Help",
+		StatusBanner: "lazygcp ready! [0] Cross-Correlate (TF↔VPC-SC↔IAM↔Cost), [1-9] Modules, [c] Correlate, [G/L/U] Prod Gate, [?] Help",
 	}
 	app.updateTermSize()
 	return app
+}
+
+// HandleKey processes a single keyboard input event (exported for testing & scripted automation).
+func (a *App) HandleKey(key string) bool {
+	return a.handleKey(key)
 }
 
 // ActivePTYSession returns the live PTYSession for the currently selected resource, if any.
@@ -114,6 +148,33 @@ func (a *App) FilteredProjectList() []string {
 func (a *App) FilteredResources() []*gcp.GCPResource {
 	var list []*gcp.GCPResource
 	q := strings.ToLower(strings.TrimSpace(a.FilterQuery))
+
+	// Module [0 :corr]: Unified Cross-Correlation Matrix ordered by multi-axis toxic risk score.
+	if a.ActiveCat == gcp.CatCrossCorrelation {
+		byID := make(map[string]*gcp.GCPResource, len(a.State.Resources))
+		for i := range a.State.Resources {
+			r := &a.State.Resources[i]
+			byID[r.ID] = r
+		}
+		for _, rc := range a.State.CorrelationMatrix {
+			r, ok := byID[rc.ResourceID]
+			if !ok {
+				continue
+			}
+			if q != "" {
+				hay := strings.ToLower(r.Name + " " + r.Kind + " " + r.Region + " " +
+					rc.Terraform.Status + " " + rc.Terraform.Address + " " +
+					rc.VPCSC.Status + " " + rc.VPCSC.APIService + " " + rc.VPCSC.PerimeterName + " " +
+					rc.IAM.Principal + " " + rc.IAM.Summary)
+				if !strings.Contains(hay, q) {
+					continue
+				}
+			}
+			list = append(list, r)
+		}
+		return list
+	}
+
 	for i := range a.State.Resources {
 		r := &a.State.Resources[i]
 		if a.ActiveCat == gcp.CatFinOps {
@@ -174,6 +235,12 @@ func (a *App) RunInteractive() error {
 	fd := int(os.Stdin.Fd())
 	origState, err := enableRawMode(fd)
 	if err != nil {
+		if !isInteractiveConsole() {
+			fmt.Fprintf(os.Stderr, "\n⚠️  Cannot start interactive ANSI TUI: %v\n", err)
+			fmt.Fprintf(os.Stderr, "👉 Tip: Open Windows Terminal (wt.exe) or standard PowerShell (powershell.exe) — NOT PowerShell ISE — and run:\n")
+			fmt.Fprintf(os.Stderr, "        .\\lazygcp.exe --demo -p acme-fintech-prod-01\n\n")
+			return err
+		}
 		fmt.Println(a.RenderFrame())
 		return nil
 	}
@@ -320,7 +387,7 @@ func parseKey(b []byte) string {
 			return string(b[0])
 		}
 	}
-	if len(b) >= 3 && b[0] == 27 && b[1] == '[' {
+	if len(b) >= 3 && b[0] == 27 && (b[1] == '[' || b[1] == 'O') {
 		switch b[2] {
 		case 'A':
 			return "up"
@@ -342,6 +409,81 @@ func parseKey(b []byte) string {
 func (a *App) handleKey(key string) bool {
 	if key == "ctrl+c" {
 		return true
+	}
+
+	// 0a. Universal "Prod Unwritable" Gate Blocked Modal
+	if a.ShowGateBlockedModal {
+		switch key {
+		case "u", "U":
+			a.ShowGateBlockedModal = false
+			a.openBreakGlassModal()
+		case "g", "G":
+			a.ShowGateBlockedModal = false
+			a.ShowGatePolicyModal = true
+		case "esc", "q", "enter", "n", "N":
+			a.ShowGateBlockedModal = false
+			a.StatusBanner = "🔒 Prod Unwritable Gate active — write action remained blocked."
+		}
+		return false
+	}
+
+	// 0b. Break-Glass Time-Boxed Unlock Modal ([U])
+	if a.ShowBreakGlassModal {
+		switch key {
+		case "esc":
+			a.ShowBreakGlassModal = false
+			a.BreakGlassInput = ""
+			a.BreakGlassReason = ""
+			a.BreakGlassError = ""
+			a.StatusBanner = "Cancelled break-glass unlock — Universal Prod Unwritable Gate remains LOCKED."
+		case "tab", "down":
+			a.BreakGlassFocus = (a.BreakGlassFocus + 1) % 2
+		case "up":
+			a.BreakGlassFocus = (a.BreakGlassFocus + 1) % 2
+		case "enter":
+			if err := a.State.WriteGate.UnlockBreakGlass(a.BreakGlassInput, a.BreakGlassReason); err != nil {
+				a.BreakGlassError = err.Error()
+			} else {
+				a.ShowBreakGlassModal = false
+				a.BreakGlassInput = ""
+				a.BreakGlassReason = ""
+				a.BreakGlassError = ""
+				a.StatusBanner = fmt.Sprintf("🔓 BREAK-GLASS UNLOCKED for %s on '%s'! Press [L] to re-lock immediately.",
+					a.State.WriteGate.BreakGlassTTL.Round(time.Second), a.State.ProjectID)
+			}
+		case "backspace":
+			if a.BreakGlassFocus == 0 && len(a.BreakGlassInput) > 0 {
+				_, sz := utf8.DecodeLastRuneInString(a.BreakGlassInput)
+				a.BreakGlassInput = a.BreakGlassInput[:len(a.BreakGlassInput)-sz]
+			} else if a.BreakGlassFocus == 1 && len(a.BreakGlassReason) > 0 {
+				_, sz := utf8.DecodeLastRuneInString(a.BreakGlassReason)
+				a.BreakGlassReason = a.BreakGlassReason[:len(a.BreakGlassReason)-sz]
+			}
+		default:
+			if len(key) == 1 && key[0] >= 32 && key[0] <= 126 {
+				if a.BreakGlassFocus == 0 {
+					a.BreakGlassInput += key
+				} else {
+					a.BreakGlassReason += key
+				}
+				a.BreakGlassError = ""
+			}
+		}
+		return false
+	}
+
+	// 0c. Universal Prod Unwritable Gate Policy & Audit Modal ([G])
+	if a.ShowGatePolicyModal {
+		switch key {
+		case "esc", "q", "g", "G", "enter":
+			a.ShowGatePolicyModal = false
+		case "l", "L":
+			a.lockWriteGate()
+		case "u", "U":
+			a.ShowGatePolicyModal = false
+			a.openBreakGlassModal()
+		}
+		return false
 	}
 
 	// 1. Interactive [y/N] Safety Confirmation Modal for Live GCP Mutations
@@ -578,6 +720,8 @@ func (a *App) handleKey(key string) bool {
 			a.SelectedIdx = 0
 		}
 		a.InspectorScroll = 0
+	case "0":
+		a.switchCategory(gcp.CatCrossCorrelation)
 	case "1":
 		a.switchCategory(gcp.CatCloudRun)
 	case "2":
@@ -618,9 +762,22 @@ func (a *App) handleKey(key string) bool {
 			a.switchCategory(a.ActiveCat - 1)
 		}
 	case "right", "l":
-		if a.ActiveCat < gcp.CatTimeMachine {
+		if a.ActiveCat < gcp.CatCrossCorrelation {
 			a.switchCategory(a.ActiveCat + 1)
 		}
+	case "c":
+		a.InspectorTab = TabCorrelation
+		a.InlineTermActive = false
+		a.TermFullscreen = false
+		a.InspectorScroll = 0
+		a.StatusBanner = "⬡ Cross-Correlation Inspector (Terraform ↔ VPC-SC ↔ IAM ↔ Cost) active. Press [0] for full project matrix!"
+	case "G":
+		a.ShowGatePolicyModal = true
+		a.StatusBanner = "Viewing Universal Prod Unwritable Gate Policy & Audit Log ([L] Lock, [U] Break-Glass, [Esc] Close)."
+	case "L":
+		a.lockWriteGate()
+	case "U":
+		a.openBreakGlassModal()
 	case "v":
 		a.InspectorTab = TabOverview
 		a.InlineTermActive = false
@@ -686,9 +843,13 @@ func (a *App) handleKey(key string) bool {
 		if a.State.LiveMode {
 			a.StatusBanner = fmt.Sprintf("Refreshing live GCP resources for project %s via HTTP/2 REST...", a.State.ProjectID)
 			a.draw()
-			if fresh, err := gcp.FetchLiveProjectState(a.State.ProjectID); err == nil {
+			if fresh, err := gcp.FetchLiveProjectStateWithOptions(gcp.FetchOptions{
+				OverrideProject: a.State.ProjectID,
+				TFDir:           a.TFDir,
+				GateOpts:        a.GateOpts,
+			}); err == nil {
 				a.State = fresh
-				a.StatusBanner = fmt.Sprintf("Refreshed project '%s' (%d live resources).", a.State.ProjectID, len(a.State.Resources))
+				a.StatusBanner = fmt.Sprintf("Refreshed project '%s' (%d live resources, %d correlated).", a.State.ProjectID, len(a.State.Resources), len(a.State.CorrelationMatrix))
 			}
 		}
 	case "f":
@@ -711,7 +872,11 @@ func (a *App) switchCategory(cat gcp.ResourceCategory) {
 	a.ActiveCat = cat
 	a.SelectedIdx = 0
 	a.TableOffset = 0
-	a.InspectorTab = TabOverview
+	if cat == gcp.CatCrossCorrelation {
+		a.InspectorTab = TabCorrelation
+	} else {
+		a.InspectorTab = TabOverview
+	}
 	a.InspectorScroll = 0
 	a.InlineTermActive = false
 	a.TermFullscreen = false
@@ -736,28 +901,31 @@ func (a *App) cycleModuleInspectorTab() {
 	a.InspectorScroll = 0
 	res := a.CurrentResource()
 	switch a.ActiveCat {
+	case gcp.CatCrossCorrelation:
+		order := []InspectorSubTab{TabCorrelation, TabOverview, TabTerraform, TabIAMZero, TabLogsAI}
+		a.InspectorTab = nextTabInOrder(a.InspectorTab, order)
 	case gcp.CatCloudRun:
-		order := []InspectorSubTab{TabOverview, TabServiceYAML, TabInlineTerminal, TabTerraform, TabLogsAI}
+		order := []InspectorSubTab{TabOverview, TabCorrelation, TabServiceYAML, TabInlineTerminal, TabTerraform, TabLogsAI}
 		a.InspectorTab = nextTabInOrder(a.InspectorTab, order)
 	case gcp.CatGKECompute:
 		if isVMResourcePoweredOff(res) {
-			order := []InspectorSubTab{TabOverview, TabTerraform, TabLogsAI}
+			order := []InspectorSubTab{TabOverview, TabCorrelation, TabTerraform, TabLogsAI}
 			a.InspectorTab = nextTabInOrder(a.InspectorTab, order)
 		} else {
-			order := []InspectorSubTab{TabOverview, TabInlineTerminal, TabTerraform, TabLogsAI}
+			order := []InspectorSubTab{TabOverview, TabCorrelation, TabInlineTerminal, TabTerraform, TabLogsAI}
 			a.InspectorTab = nextTabInOrder(a.InspectorTab, order)
 		}
 	case gcp.CatStorageSQL:
-		order := []InspectorSubTab{TabOverview, TabInlineTerminal, TabTerraform, TabLogsAI}
+		order := []InspectorSubTab{TabOverview, TabCorrelation, TabInlineTerminal, TabTerraform, TabLogsAI}
 		a.InspectorTab = nextTabInOrder(a.InspectorTab, order)
 	case gcp.CatIAMZero:
-		order := []InspectorSubTab{TabOverview, TabIAMZero, TabTerraform}
+		order := []InspectorSubTab{TabOverview, TabCorrelation, TabIAMZero, TabTerraform}
 		a.InspectorTab = nextTabInOrder(a.InspectorTab, order)
 	case gcp.CatFinOps:
-		order := []InspectorSubTab{TabOverview, TabTerraform}
+		order := []InspectorSubTab{TabOverview, TabCorrelation, TabTerraform}
 		a.InspectorTab = nextTabInOrder(a.InspectorTab, order)
 	default:
-		order := []InspectorSubTab{TabOverview, TabTerraform, TabLogsAI}
+		order := []InspectorSubTab{TabOverview, TabCorrelation, TabTerraform, TabLogsAI}
 		a.InspectorTab = nextTabInOrder(a.InspectorTab, order)
 	}
 }
@@ -791,7 +959,11 @@ func (a *App) switchToProject(targetProj string) {
 	if a.State.LiveMode {
 		a.StatusBanner = fmt.Sprintf("Switching to live GCP project '%s' (HTTP/2 parallel discovery)...", targetProj)
 		a.draw()
-		if fresh, err := gcp.FetchLiveProjectState(targetProj); err == nil {
+		if fresh, err := gcp.FetchLiveProjectStateWithOptions(gcp.FetchOptions{
+			OverrideProject: targetProj,
+			TFDir:           a.TFDir,
+			GateOpts:        a.GateOpts,
+		}); err == nil {
 			if len(a.State.ProjectList) > 0 {
 				fresh.ProjectList = a.State.ProjectList
 			}
@@ -802,13 +974,26 @@ func (a *App) switchToProject(targetProj string) {
 			a.InspectorScroll = 0
 			a.InlineTermActive = false
 			a.TermFullscreen = false
-			a.StatusBanner = fmt.Sprintf("✅ Switched live GCP Project -> %s (%d resources loaded)", targetProj, len(fresh.Resources))
+			locked, _, _, _, _, _ := a.State.WriteGate.StatusSnapshot()
+			gateNote := "WRITABLE"
+			if locked {
+				gateNote = "🔒 PROD UNWRITABLE"
+			}
+			a.StatusBanner = fmt.Sprintf("✅ Switched live GCP Project -> %s (%d resources | Gate: %s)", targetProj, len(fresh.Resources), gateNote)
 		} else {
 			a.StatusBanner = fmt.Sprintf("⚠️ Failed to switch to project '%s': %v", targetProj, err)
 		}
 	} else {
 		a.State.ProjectID = targetProj
-		a.StatusBanner = fmt.Sprintf("Switched active GCP Project context -> %s", a.State.ProjectID)
+		if a.State.WriteGate != nil {
+			a.State.WriteGate.ReevaluateForProject(targetProj, nil)
+		}
+		locked, _, _, _, _, _ := a.State.WriteGate.StatusSnapshot()
+		if locked {
+			a.StatusBanner = fmt.Sprintf("Switched active GCP Project -> %s (🔒 Universal Prod Unwritable Gate ENGAGED!)", a.State.ProjectID)
+		} else {
+			a.StatusBanner = fmt.Sprintf("Switched active GCP Project -> %s (🟢 Non-Prod Writable — press [L] to lock anytime)", a.State.ProjectID)
+		}
 	}
 }
 
@@ -858,10 +1043,79 @@ func (a *App) executeColonCommand(cmd string) bool {
 		a.switchCategory(gcp.CatFinOps)
 	case "diff", "rewind", "audit", "9":
 		a.switchCategory(gcp.CatTimeMachine)
+	case "corr", "correlate", "graph", "mesh", "matrix", "vpcsc", "vpc-sc", "0":
+		a.switchCategory(gcp.CatCrossCorrelation)
+	case "lock", "ro", "readonly":
+		a.lockWriteGate()
+	case "unlock", "breakglass", "break-glass":
+		a.openBreakGlassModal()
+	case "gate", "guard":
+		a.ShowGatePolicyModal = true
+		a.StatusBanner = "Viewing Universal Prod Unwritable Gate Policy & Audit Log."
 	default:
 		a.StatusBanner = fmt.Sprintf("Command Executed: ':%s' -> Inspected %d live resources.", cmd, len(a.State.Resources))
 	}
 	return false
+}
+
+// guardWriteAction evaluates an operation against the Universal Prod Unwritable Gate across ALL GCP services.
+// Returns true if allowed, or opens the Gate Blocked Modal and returns false if blocked.
+func (a *App) guardWriteAction(action gcp.WriteAction) bool {
+	if a.State == nil || a.State.WriteGate == nil {
+		return true
+	}
+	dec := a.State.WriteGate.Evaluate(action)
+	if !dec.Allowed {
+		a.ShowGateBlockedModal = true
+		a.BlockedAction = action
+		a.BlockedDecision = dec
+		a.ShowSSHModal = false
+		a.SSHModalPromptIAP = false
+		a.ConfirmModal = false
+		a.InlineTermActive = false
+		a.TermFullscreen = false
+		if dec.CanUnlock {
+			a.StatusBanner = fmt.Sprintf("🔒 BLOCKED [%s]: Universal Prod Unwritable Gate active on '%s'. Press [U] for Break-Glass or [Esc] to close.", dec.OpClass, a.State.ProjectID)
+		} else {
+			a.StatusBanner = fmt.Sprintf("🔒 BLOCKED [%s]: Strict Read-Only (--read-only) mode active — all GCP writes disabled.", dec.OpClass)
+		}
+		return false
+	}
+	return true
+}
+
+func (a *App) lockWriteGate() {
+	if a.State == nil || a.State.WriteGate == nil {
+		return
+	}
+	a.State.WriteGate.Lock("Manually locked by operator ([L] Universal Prod Unwritable Gate)")
+	a.InlineTermActive = false
+	a.TermFullscreen = false
+	a.ShowSSHModal = false
+	a.ConfirmModal = false
+	a.StatusBanner = fmt.Sprintf("🔒 Universal Prod Unwritable Gate LOCKED for '%s' (ALL GCP services protected).", a.State.ProjectID)
+}
+
+func (a *App) openBreakGlassModal() {
+	if a.State == nil || a.State.WriteGate == nil {
+		return
+	}
+	locked, strictRO, _, _, _, _ := a.State.WriteGate.StatusSnapshot()
+	if strictRO {
+		a.ShowGatePolicyModal = true
+		a.StatusBanner = "🔒 Break-glass disabled: lazygcp was launched with --read-only (immutable strict read-only mode)."
+		return
+	}
+	if !locked {
+		a.StatusBanner = fmt.Sprintf("🔓 Project '%s' is already writable. Press [L] to engage Prod Unwritable Gate.", a.State.ProjectID)
+		return
+	}
+	a.ShowBreakGlassModal = true
+	a.BreakGlassInput = ""
+	a.BreakGlassReason = ""
+	a.BreakGlassFocus = 0
+	a.BreakGlassError = ""
+	a.StatusBanner = fmt.Sprintf("Break-Glass Unlock: Type exact project ID '%s' and press [Enter] to unlock for %s.", a.State.ProjectID, a.State.WriteGate.BreakGlassTTL.Round(time.Second))
 }
 
 // openSSHModal opens the interactive SSH Connection Mode Selector (Direct SSH vs IAP Tunnel + Best-Practice IAP Setup) for a running VM.
@@ -879,6 +1133,15 @@ func (a *App) openSSHModal() {
 		a.TermFullscreen = false
 		a.InspectorTab = TabOverview
 		a.StatusBanner = fmt.Sprintf("⚠️ Cannot open SSH terminal: VM '%s' is currently %s. Press [f] or [r] to Power On the VM first!", res.Name, res.Status)
+		return
+	}
+	if !a.guardWriteAction(gcp.WriteAction{
+		Category:     res.Category,
+		OpClass:      gcp.OpInteractiveShell,
+		ResourceName: res.Name,
+		Description:  fmt.Sprintf("Open interactive SSH / IAP terminal session on Compute VM '%s'", res.Name),
+		Command:      fmt.Sprintf("gcloud compute ssh %s --zone=%s --project=%s --tunnel-through-iap", res.Name, res.Region, a.State.ProjectID),
+	}) {
 		return
 	}
 	a.ShowSSHModal = true
@@ -942,6 +1205,21 @@ func (a *App) isIAPConfiguredForVM(res *gcp.GCPResource) bool {
 // startVMSSHPTY launches an inline PTY SSH session to the selected Compute VM using Direct SSH, IAP Tunnel, or Automatic Best-Practice IAP Configuration + IAP Tunnel.
 func (a *App) startVMSSHPTY(res *gcp.GCPResource, mode string) {
 	if res == nil {
+		return
+	}
+	opClass := gcp.OpInteractiveShell
+	desc := fmt.Sprintf("Launch %s SSH PTY session on Compute VM '%s'", mode, res.Name)
+	if mode == "configure-iap" {
+		opClass = gcp.OpMutateNetworkVPCSC
+		desc = fmt.Sprintf("Configure IAP API, VPC Firewall (35.235.240.0/20), Project IAM & open SSH PTY on '%s'", res.Name)
+	}
+	if !a.guardWriteAction(gcp.WriteAction{
+		Category:     res.Category,
+		OpClass:      opClass,
+		ResourceName: res.Name,
+		Description:  desc,
+		Command:      fmt.Sprintf("gcloud compute ssh %s --zone=%s --project=%s (%s)", res.Name, res.Region, a.State.ProjectID, mode),
+	}) {
 		return
 	}
 	// Close any previous PTY session for this VM when launching a newly chosen SSH mode
@@ -1068,6 +1346,13 @@ func (a *App) openLivePTYOrInspect() {
 		return
 	}
 
+	if a.ActiveCat == gcp.CatCrossCorrelation {
+		a.InspectorTab = TabCorrelation
+		a.InspectorScroll = 0
+		a.StatusBanner = "⬡ Inspecting 4-Axis Cross-Correlation (Terraform ↔ VPC-SC ↔ IAM ↔ Cost). Press [t]/[w] for Unified Remediation HCL!"
+		return
+	}
+
 	res := a.CurrentResource()
 	if res == nil {
 		return
@@ -1079,6 +1364,17 @@ func (a *App) openLivePTYOrInspect() {
 		a.TermFullscreen = false
 		a.InspectorTab = TabOverview
 		a.StatusBanner = fmt.Sprintf("⚠️ Cannot open SSH terminal: VM '%s' is currently %s. Press [f] or [r] to Power On the VM first!", res.Name, res.Status)
+		return
+	}
+
+	// Enforce Universal Prod Unwritable Gate on ALL interactive write shells (VM SSH, GKE kubectl, Cloud SQL, GCS, Cloud Run)!
+	if !a.guardWriteAction(gcp.WriteAction{
+		Category:     res.Category,
+		OpClass:      gcp.OpInteractiveShell,
+		ResourceName: res.Name,
+		Description:  fmt.Sprintf("Open interactive shell / console PTY for %s '%s'", res.Kind, res.Name),
+		Command:      res.GcloudCmd,
+	}) {
 		return
 	}
 
@@ -1174,8 +1470,19 @@ func (a *App) triggerFirewallBlock() {
 		a.StatusBanner = "Immediate Block [b] is for VPC Firewall rules (Module [6]). Switch to [6] to block/disable firewall rules."
 		return
 	}
+	action := gcp.WriteAction{
+		Category:     res.Category,
+		OpClass:      gcp.OpMutateNetworkVPCSC,
+		ResourceName: res.Name,
+		Description:  fmt.Sprintf("Block/unblock VPC Firewall rule '%s'", res.Name),
+		Command:      res.BlockCmd,
+	}
+	if !a.guardWriteAction(action) {
+		return
+	}
 	a.ConfirmModal = true
 	a.ConfirmKind = "block"
+	a.PendingConfirmAction = action
 	if strings.Contains(res.BlockCmd, "--no-disabled") {
 		a.ConfirmTitle = fmt.Sprintf("Re-enable disabled VPC Firewall Rule '%s'?", res.Name)
 	} else {
@@ -1188,8 +1495,19 @@ func (a *App) triggerRollbackOrShift() {
 	if a.ActiveCat == gcp.CatTimeMachine {
 		if a.SelectedIdx < len(a.State.AuditTimeline) {
 			ev := a.State.AuditTimeline[a.SelectedIdx]
+			action := gcp.WriteAction{
+				Category:     gcp.CatTimeMachine,
+				OpClass:      gcp.OpMutateAuditRevert,
+				ResourceName: ev.Resource,
+				Description:  fmt.Sprintf("Execute Undo / Revert command for Audit Event '%s' (%s)", ev.Action, ev.ID),
+				Command:      ev.Rollback,
+			}
+			if !a.guardWriteAction(action) {
+				return
+			}
 			a.ConfirmModal = true
 			a.ConfirmKind = "exec"
+			a.PendingConfirmAction = action
 			a.ConfirmTitle = fmt.Sprintf("Execute Undo / Revert Action for Audit Event '%s' (%s)?", ev.Action, ev.ID)
 			a.ConfirmCommand = ev.Rollback
 		}
@@ -1199,13 +1517,25 @@ func (a *App) triggerRollbackOrShift() {
 	if res == nil {
 		return
 	}
+	action := gcp.WriteAction{
+		Category:     res.Category,
+		OpClass:      gcp.OpClassForCategory(res.Category),
+		ResourceName: res.Name,
+		Description:  fmt.Sprintf("Execute rollback / state-mutating action on %s '%s'", res.Kind, res.Name),
+		Command:      res.GcloudCmd,
+	}
+	if !a.guardWriteAction(action) {
+		return
+	}
 	if a.State.LiveMode {
 		a.ConfirmModal = true
 		a.ConfirmKind = "exec"
+		a.PendingConfirmAction = action
 		a.ConfirmTitle = fmt.Sprintf("Execute live gcloud action on '%s'?", res.Name)
 		a.ConfirmCommand = res.GcloudCmd
 		return
 	}
+	a.StatusBanner = fmt.Sprintf("[DEMO] Break-glass permitted rollback preview on '%s': $ %s", res.Name, res.GcloudCmd)
 }
 
 func (a *App) triggerAutoFix() {
@@ -1213,13 +1543,25 @@ func (a *App) triggerAutoFix() {
 	if res == nil {
 		return
 	}
+	action := gcp.WriteAction{
+		Category:     res.Category,
+		OpClass:      gcp.OpClassForCategory(res.Category),
+		ResourceName: res.Name,
+		Description:  fmt.Sprintf("Apply security / IAM / FinOps remediation on %s '%s'", res.Kind, res.Name),
+		Command:      res.GcloudCmd,
+	}
+	if !a.guardWriteAction(action) {
+		return
+	}
 	if a.State.LiveMode {
 		a.ConfirmModal = true
 		a.ConfirmKind = "exec"
+		a.PendingConfirmAction = action
 		a.ConfirmTitle = fmt.Sprintf("Execute live remediation / optimization command on '%s'?", res.Name)
 		a.ConfirmCommand = res.GcloudCmd
 		return
 	}
+	a.StatusBanner = fmt.Sprintf("[DEMO] Break-glass permitted remediation preview on '%s': $ %s", res.Name, res.GcloudCmd)
 }
 
 func (a *App) triggerTunnelProxy() {
@@ -1228,35 +1570,60 @@ func (a *App) triggerTunnelProxy() {
 		return
 	}
 	proj := a.State.ProjectID
+	var tunCmd string
+	switch {
+	case strings.HasPrefix(res.ID, "gce-") || strings.Contains(res.Kind, "VM"):
+		tunCmd = fmt.Sprintf("gcloud compute start-iap-tunnel %s 22 --local-host-port=localhost:8443 --zone=%s --project=%s", res.Name, res.Region, proj)
+	case strings.HasPrefix(res.ID, "sql-") || strings.Contains(res.Kind, "Cloud SQL"):
+		tunCmd = fmt.Sprintf("cloud-sql-proxy %s:%s:%s --port=5432 --auto-iam-authn", proj, res.Region, res.Name)
+	case strings.HasPrefix(res.ID, "run-") || strings.Contains(res.Kind, "CloudRun"):
+		tunCmd = fmt.Sprintf("gcloud run services proxy %s --port=8080 --region=%s --project=%s", res.Name, res.Region, proj)
+	default:
+		a.StatusBanner = fmt.Sprintf("Press [s] to open the Live SSH/Shell PTY for '%s'.", res.Name)
+		return
+	}
+	action := gcp.WriteAction{
+		Category:     res.Category,
+		OpClass:      gcp.OpProxyTunnel,
+		ResourceName: res.Name,
+		Description:  fmt.Sprintf("Start local proxy / IAP tunnel to %s '%s'", res.Kind, res.Name),
+		Command:      tunCmd,
+	}
+	if !a.guardWriteAction(action) {
+		return
+	}
 	if a.State.LiveMode {
-		var tunCmd string
-		switch {
-		case strings.HasPrefix(res.ID, "gce-") || strings.Contains(res.Kind, "VM"):
-			tunCmd = fmt.Sprintf("gcloud compute start-iap-tunnel %s 22 --local-host-port=localhost:8443 --zone=%s --project=%s", res.Name, res.Region, proj)
-		case strings.HasPrefix(res.ID, "sql-") || strings.Contains(res.Kind, "Cloud SQL"):
-			tunCmd = fmt.Sprintf("cloud-sql-proxy %s:%s:%s --port=5432 --auto-iam-authn", proj, res.Region, res.Name)
-		case strings.HasPrefix(res.ID, "run-") || strings.Contains(res.Kind, "CloudRun"):
-			tunCmd = fmt.Sprintf("gcloud run services proxy %s --port=8080 --region=%s --project=%s", res.Name, res.Region, proj)
-		default:
-			a.StatusBanner = fmt.Sprintf("Press [s] to open the Live SSH/Shell PTY for '%s'.", res.Name)
-			return
-		}
 		a.ConfirmModal = true
 		a.ConfirmKind = "tunnel"
+		a.PendingConfirmAction = action
 		a.ConfirmTitle = fmt.Sprintf("Start background localhost port-forward proxy for '%s'?", res.Name)
 		a.ConfirmCommand = tunCmd
 		return
 	}
+	a.StatusBanner = fmt.Sprintf("[DEMO] Break-glass permitted proxy tunnel preview for '%s': $ %s", res.Name, tunCmd)
 }
 
 func (a *App) triggerSecretUnmask() {
 	res := a.CurrentResource()
-	if res != nil && a.State.LiveMode && res.Category == gcp.CatSecretsEnv {
-		a.ConfirmModal = true
-		a.ConfirmKind = "secret"
-		a.ConfirmTitle = fmt.Sprintf("Fetch & unmask live Secret Manager payload for '%s'?", res.Name)
-		a.ConfirmCommand = res.GcloudCmd
-		return
+	if res != nil && res.Category == gcp.CatSecretsEnv {
+		action := gcp.WriteAction{
+			Category:     res.Category,
+			OpClass:      gcp.OpMutateSecrets,
+			ResourceName: res.Name,
+			Description:  fmt.Sprintf("Access & unmask production Secret Manager payload '%s'", res.Name),
+			Command:      res.GcloudCmd,
+		}
+		if !a.guardWriteAction(action) {
+			return
+		}
+		if a.State.LiveMode {
+			a.ConfirmModal = true
+			a.ConfirmKind = "secret"
+			a.PendingConfirmAction = action
+			a.ConfirmTitle = fmt.Sprintf("Fetch & unmask live Secret Manager payload for '%s'?", res.Name)
+			a.ConfirmCommand = res.GcloudCmd
+			return
+		}
 	}
 	a.UnmaskSecrets = !a.UnmaskSecrets
 	if a.UnmaskSecrets {
@@ -1268,8 +1635,22 @@ func (a *App) triggerSecretUnmask() {
 
 func (a *App) executeConfirmedAction() {
 	res := a.CurrentResource()
+	action := a.PendingConfirmAction
+	if action.Command == "" {
+		action.Command = a.ConfirmCommand
+	}
+	if action.ResourceName == "" && res != nil {
+		action.ResourceName = res.Name
+	}
+
 	switch a.ConfirmKind {
 	case "secret":
+		if action.OpClass == "" {
+			action.OpClass = gcp.OpMutateSecrets
+		}
+		if !a.guardWriteAction(action) {
+			return
+		}
 		if res != nil {
 			a.StatusBanner = fmt.Sprintf("Fetching latest secret version for '%s'...", res.Name)
 			a.draw()
@@ -1284,9 +1665,9 @@ func (a *App) executeConfirmedAction() {
 		}
 	case "tunnel":
 		if res != nil {
-			pid, err := gcp.StartBackgroundTunnelProcess(a.ConfirmCommand)
+			pid, err := gcp.StartGuardedBackgroundTunnel(a.State.WriteGate, action)
 			if err != nil {
-				a.StatusBanner = fmt.Sprintf("⚠️ Tunnel start error: %v", err)
+				a.StatusBanner = fmt.Sprintf("⚠️ Tunnel blocked/error: %v", err)
 			} else {
 				tun := fmt.Sprintf("PID %d (%s)", pid, a.ConfirmCommand)
 				res.LocalTunnel = tun
@@ -1297,7 +1678,7 @@ func (a *App) executeConfirmedAction() {
 	case "block":
 		a.StatusBanner = fmt.Sprintf("Executing Firewall Block/Unblock: %s ...", a.ConfirmCommand)
 		a.draw()
-		lines, err := gcp.ExecuteLiveShellCommandMultiLine(a.ConfirmCommand)
+		lines, err := gcp.ExecuteGuardedShellCommand(a.State.WriteGate, action)
 		if res != nil {
 			res.LastExecTitle = "Firewall Block/Unblock Result"
 			res.LastExecOutput = lines
@@ -1313,21 +1694,21 @@ func (a *App) executeConfirmedAction() {
 			}
 		}
 		if err != nil {
-			a.StatusBanner = fmt.Sprintf("⚠️ Firewall update error: %v", err)
+			a.StatusBanner = fmt.Sprintf("⚠️ Firewall update blocked/error: %v", err)
 		} else {
 			a.StatusBanner = fmt.Sprintf("🛡️ Firewall rule '%s' updated! Status is now %s.", res.Name, res.Status)
 		}
 	default:
 		a.StatusBanner = fmt.Sprintf("Executing: %s ...", a.ConfirmCommand)
 		a.draw()
-		lines, err := gcp.ExecuteLiveShellCommandMultiLine(a.ConfirmCommand)
+		lines, err := gcp.ExecuteGuardedShellCommand(a.State.WriteGate, action)
 		if a.ActiveCat == gcp.CatTimeMachine && a.SelectedIdx < len(a.State.AuditTimeline) {
 			a.State.AuditTimeline[a.SelectedIdx].FullJSON = lines
 			a.ShowFullAuditJSON = true
 			a.InspectorScroll = 0
 		}
 		if err != nil {
-			a.StatusBanner = fmt.Sprintf("⚠️ Command error: %v", err)
+			a.StatusBanner = fmt.Sprintf("⚠️ Command blocked/error: %v", err)
 		} else {
 			a.StatusBanner = fmt.Sprintf("✅ Executed live action (%d lines output).", len(lines))
 		}
@@ -1339,9 +1720,17 @@ func (a *App) exportTerraformFile() {
 	if res == nil {
 		return
 	}
-	filename := fmt.Sprintf("%s.tf", strings.ReplaceAll(strings.TrimPrefix(res.Name, "gs://"), "/", "-"))
+	baseName := strings.ReplaceAll(strings.TrimPrefix(res.Name, "gs://"), "/", "-")
+	baseName = strings.ReplaceAll(baseName, " ", "-")
+	if (a.ActiveCat == gcp.CatCrossCorrelation || a.InspectorTab == TabCorrelation) && res.Correlation != nil && res.Correlation.UnifiedTerraformHCL != "" {
+		filename := fmt.Sprintf("%s-correlated.tf", baseName)
+		_ = os.WriteFile(filename, []byte(res.Correlation.UnifiedTerraformHCL+"\n"), 0644)
+		a.StatusBanner = fmt.Sprintf("💾 Exported Unified 4-Axis Terraform Patch (TF+VPC-SC+IAM+Cost) to ./%s! (Read-only local write)", filename)
+		return
+	}
+	filename := fmt.Sprintf("%s.tf", baseName)
 	_ = os.WriteFile(filename, []byte(res.TerraformHCL+"\n"), 0644)
-	a.StatusBanner = fmt.Sprintf("💾 Exported 1:1 Terraform HCL to ./%s!", filename)
+	a.StatusBanner = fmt.Sprintf("💾 Exported 1:1 Terraform HCL to ./%s! (Read-only local write)", filename)
 }
 
 func minInt(a, b int) int {

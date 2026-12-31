@@ -5,6 +5,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/damian-sztankowski/lazygcp/internal/gcp"
 )
@@ -381,6 +382,9 @@ func (a *App) countModuleItems(cat gcp.ResourceCategory) int {
 	if cat == gcp.CatTimeMachine {
 		return len(a.State.AuditTimeline)
 	}
+	if cat == gcp.CatCrossCorrelation {
+		return len(a.State.CorrelationMatrix)
+	}
 	n := 0
 	for _, r := range a.State.Resources {
 		if cat == gcp.CatFinOps {
@@ -399,51 +403,111 @@ type subTabDef struct {
 	label string
 }
 
-// moduleSubTabs returns ONLY the relevant inspector tabs for the active module (no VM YAML, no cross-module clutter).
+// moduleSubTabs returns ONLY the relevant inspector tabs for the active module (plus [c] Cross-Correlation),
+// adapting label verbosity to terminal width so all tabs remain visible without truncation.
 func (a *App) moduleSubTabs() []subTabDef {
+	wide := a.Width >= 136
+	corrLabel := "[c] Correlate"
+	if wide {
+		corrLabel = "[c] TF↔VPC-SC↔IAM↔Cost"
+	}
 	switch a.ActiveCat {
+	case gcp.CatCrossCorrelation:
+		tfLabel := "[t] Unified TF"
+		if wide {
+			tfLabel = "[t] Unified Terraform"
+		}
+		return []subTabDef{
+			{TabCorrelation, corrLabel},
+			{TabOverview, "[v] Overview"},
+			{TabTerraform, tfLabel},
+			{TabIAMZero, "[z] IAM"},
+			{TabLogsAI, "[a] Cloud Logs"},
+		}
 	case gcp.CatCloudRun:
+		if wide {
+			return []subTabDef{
+				{TabOverview, "[v] Overview"},
+				{TabCorrelation, "[c] TF↔VPC-SC↔IAM↔Cost"},
+				{TabServiceYAML, "[y] YAML"},
+				{TabInlineTerminal, "[s] Terminal"},
+				{TabTerraform, "[t] Terraform"},
+				{TabLogsAI, "[a] Cloud Logs"},
+			}
+		}
 		return []subTabDef{
 			{TabOverview, "[v] Overview"},
+			{TabCorrelation, "[c] Corr"},
 			{TabServiceYAML, "[y] YAML"},
-			{TabInlineTerminal, "[s] Terminal"},
-			{TabTerraform, "[t] Terraform"},
+			{TabInlineTerminal, "[s] PTY"},
+			{TabTerraform, "[t] TF"},
 			{TabLogsAI, "[a] Cloud Logs"},
 		}
 	case gcp.CatGKECompute:
 		if isVMResourcePoweredOff(a.CurrentResource()) {
 			return []subTabDef{
-				{TabOverview, "[v] VM Overview (Powered Off)"},
+				{TabOverview, "[v] Overview (Off)"},
+				{TabCorrelation, corrLabel},
+				{TabTerraform, "[t] Terraform"},
+				{TabLogsAI, "[a] Cloud Logs"},
+			}
+		}
+		if wide {
+			return []subTabDef{
+				{TabOverview, "[v] VM / GKE Overview"},
+				{TabCorrelation, "[c] TF↔VPC-SC↔IAM↔Cost"},
+				{TabInlineTerminal, "[s] Live SSH Terminal"},
 				{TabTerraform, "[t] 1:1 Terraform"},
 				{TabLogsAI, "[a] Cloud Logs"},
 			}
 		}
 		return []subTabDef{
-			{TabOverview, "[v] VM / GKE Overview"},
-			{TabInlineTerminal, "[s] Live SSH Terminal"},
-			{TabTerraform, "[t] 1:1 Terraform"},
+			{TabOverview, "[v] Overview"},
+			{TabCorrelation, "[c] Corr"},
+			{TabInlineTerminal, "[s] SSH"},
+			{TabTerraform, "[t] TF"},
 			{TabLogsAI, "[a] Cloud Logs"},
 		}
 	case gcp.CatStorageSQL:
+		if wide {
+			return []subTabDef{
+				{TabOverview, "[v] DB / Bucket Overview"},
+				{TabCorrelation, "[c] TF↔VPC-SC↔IAM↔Cost"},
+				{TabInlineTerminal, "[s] Inline SQL / Bucket Console"},
+				{TabTerraform, "[t] 1:1 Terraform"},
+			}
+		}
 		return []subTabDef{
-			{TabOverview, "[v] DB / Bucket Overview"},
-			{TabInlineTerminal, "[s] Inline SQL / Bucket Console"},
-			{TabTerraform, "[t] 1:1 Terraform"},
+			{TabOverview, "[v] Overview"},
+			{TabCorrelation, "[c] Correlate"},
+			{TabInlineTerminal, "[s] SQL/GCS Console"},
+			{TabTerraform, "[t] Terraform"},
 		}
 	case gcp.CatIAMZero:
+		if wide {
+			return []subTabDef{
+				{TabOverview, "[v] Role & Who Overview"},
+				{TabCorrelation, "[c] TF↔VPC-SC↔IAM↔Cost"},
+				{TabIAMZero, "[z] Permissions & Blast-Radius"},
+				{TabTerraform, "[t] 1:1 Terraform"},
+			}
+		}
 		return []subTabDef{
-			{TabOverview, "[v] Role & Who Overview"},
-			{TabIAMZero, "[z] Permissions & Blast-Radius"},
-			{TabTerraform, "[t] 1:1 Terraform"},
+			{TabOverview, "[v] Overview"},
+			{TabCorrelation, "[c] Correlate"},
+			{TabIAMZero, "[z] Blast-Radius"},
+			{TabTerraform, "[t] Terraform"},
 		}
 	case gcp.CatFinOps:
 		return []subTabDef{
-			{TabOverview, "[v] Cloud Billing & FinOps Breakdown"},
+			{TabOverview, "[v] Billing & FinOps"},
+			{TabCorrelation, corrLabel},
 			{TabTerraform, "[t] 1:1 Terraform"},
 		}
 	default:
 		return []subTabDef{
-			{TabOverview, "[v] Resource Overview"},
+			{TabOverview, "[v] Overview"},
+			{TabCorrelation, corrLabel},
 			{TabTerraform, "[t] 1:1 Terraform"},
 			{TabLogsAI, "[a] Cloud Logs"},
 		}
@@ -485,20 +549,36 @@ func (a *App) RenderFrame() string {
 		projCount = 1
 	}
 
-	topLine1 := fmt.Sprintf(" %s⚡ lazygcp%s │ Project: %s%s%s (%d avail — Press %s[P]%s to choose) │ Region: %s │ Posture: %s%s (%d/100)%s │ Acct: %s",
+	gateLocked, gateStrictRO, gateIsProd, _, gateRem, gateBlocked := a.State.WriteGate.StatusSnapshot()
+	gateBadge := BgSuccess + FgGreen + Bold + " WRITABLE " + Reset
+	switch {
+	case gateStrictRO:
+		gateBadge = BgAlert + FgRed + Bold + " 🔒 STRICT READ-ONLY " + Reset
+	case gateLocked && gateIsProd:
+		gateBadge = BgAlert + FgRed + Bold + " 🔒 PROD UNWRITABLE " + Reset
+	case gateLocked:
+		gateBadge = BgAlert + FgYellow + Bold + " 🔒 WRITE LOCKED " + Reset
+	case gateRem > 0:
+		gateBadge = FgYellow + Bold + fmt.Sprintf(" 🔓 BREAK-GLASS (%s) ", gateRem.Round(time.Second)) + Reset
+	}
+
+	topLine1 := fmt.Sprintf(" %s⚡ lazygcp%s │ Project: %s%s%s (%d — %s[P]%s) │ Gate: %s │ Posture: %s%s (%d/100)%s │ %s",
 		FgCyan+Bold, Reset,
 		FgYellow+Bold, a.State.ProjectID, Reset, projCount, FgGreen+Bold, Reset,
-		a.State.Region,
+		gateBadge,
 		gradeColor+Bold, a.State.Grade, a.State.SecurityScore, Reset,
 		a.State.ActiveAccount)
 
-	topLine2 := fmt.Sprintf(" Est. Burn: %s$%.0f/mo%s │ Reclaimable Waste: %s-$%.0f/mo%s │ Live Resources: %s%d%s │ IAM Excess Perms: %s%d%s │ Tunnels: %s%d%s │ %dx%d",
+	cs := a.State.CorrelationSummary
+	topLine2 := fmt.Sprintf(" Burn: %s$%.0f/mo%s (Save %s-$%.0f%s) │ TF Drift/ClickOps: %s%d%s │ VPC-SC Gaps: %s%d%s │ Toxic Chains: %s%d%s │ IAM Excess: %s%d%s │ Blocked: %s%d%s │ Tunnels:%d",
 		FgWhite+Bold, a.State.TotalMonthly, Reset,
 		FgGreen+Bold, a.State.Reclaimable, Reset,
-		FgCyan+Bold, len(a.State.Resources), Reset,
+		FgYellow+Bold, cs.DriftedTF+cs.UnmanagedTF, Reset,
+		FgRed+Bold, cs.VPCSCUnprotected+cs.VPCSCDryRun, Reset,
+		FgMagenta+Bold, cs.ToxicComboCount, Reset,
 		FgRed+Bold, excessPerms, Reset,
-		FgCyan+Bold, tunnelCount, Reset,
-		w, h)
+		FgOrange+Bold, gateBlocked, Reset,
+		tunnelCount)
 
 	screen = append(screen, BgHeader+padOrTrunc(topLine1, w)+Reset)
 	screen = append(screen, BgHeader+padOrTrunc(topLine2, w)+Reset)
@@ -558,6 +638,22 @@ func (a *App) RenderFrame() string {
 	}
 
 	if bodyH > 16 {
+		sideLines = append(sideLines, "")
+		sideLines = append(sideLines, FgRed+Bold+" 🔒 UNIVERSAL WRITE GATE"+Reset)
+		sideLines = append(sideLines, FgGray+" "+strings.Repeat("─", maxInt(4, innerSideW))+Reset)
+		if gateStrictRO {
+			sideLines = append(sideLines, " "+BgAlert+FgRed+Bold+" STRICT READ-ONLY (ALL) "+Reset)
+		} else if gateLocked {
+			sideLines = append(sideLines, " "+BgAlert+FgRed+Bold+" PROD UNWRITABLE (ALL) "+Reset)
+			sideLines = append(sideLines, fmt.Sprintf(" %s[U]%s Break-Glass  %s[G]%s Audit", FgYellow+Bold, Reset, FgCyan+Bold, Reset))
+		} else if gateRem > 0 {
+			sideLines = append(sideLines, fmt.Sprintf(" %sUNLOCKED (%s)%s", FgYellow+Bold, gateRem.Round(time.Second), Reset))
+			sideLines = append(sideLines, fmt.Sprintf(" %s[L]%s Re-Lock Now  %s[G]%s Audit", FgRed+Bold, Reset, FgCyan+Bold, Reset))
+		} else {
+			sideLines = append(sideLines, " "+FgGreen+Bold+"NON-PROD WRITABLE"+Reset)
+			sideLines = append(sideLines, fmt.Sprintf(" %s[L]%s Engage Lock  %s[G]%s Audit", FgYellow+Bold, Reset, FgCyan+Bold, Reset))
+		}
+
 		critCount, highCount, medCount, okCount := 0, 0, 0, 0
 		for _, r := range a.State.Resources {
 			switch r.Risk {
@@ -591,18 +687,18 @@ func (a *App) RenderFrame() string {
 		sideLines = append(sideLines, "")
 		sideLines = append(sideLines, FgCyan+Bold+" ⌘ ENGINEER ACTIONS"+Reset)
 		sideLines = append(sideLines, FgGray+" "+strings.Repeat("─", maxInt(4, innerSideW))+Reset)
+		sideLines = append(sideLines, fmt.Sprintf(" %s[0/c]%s TF↔VPC-SC↔IAM↔Cost", FgMagenta+Bold, Reset))
+		sideLines = append(sideLines, fmt.Sprintf(" %s[G/L/U]%s Prod Write Gate", FgRed+Bold, Reset))
 		sideLines = append(sideLines, fmt.Sprintf(" %s[s/e]%s Inline SSH / Console", FgGreen+Bold, Reset))
 		sideLines = append(sideLines, fmt.Sprintf(" %s[t]%s   1:1 Live Terraform HCL", FgCyan+Bold, Reset))
 		sideLines = append(sideLines, fmt.Sprintf(" %s[P]%s   List & Choose Project", FgYellow+Bold, Reset))
 		sideLines = append(sideLines, fmt.Sprintf(" %s[y]%s   Cloud Run Service YAML", FgCyan+Bold, Reset))
 		sideLines = append(sideLines, fmt.Sprintf(" %s[b]%s   Immediate Block FW Rule", FgRed+Bold, Reset))
-		sideLines = append(sideLines, fmt.Sprintf(" %s[f]%s   Apply Security/Cost Fix", FgGreen+Bold, Reset))
-		sideLines = append(sideLines, fmt.Sprintf(" %s[r]%s   Rollback / Revert Event", FgOrange+Bold, Reset))
 		sideLines = append(sideLines, fmt.Sprintf(" %s[w]%s   Export Terraform (.tf)", FgGreen+Bold, Reset))
 		sideLines = append(sideLines, fmt.Sprintf(" %s[?]%s   3-Page Reference Guide", FgYellow+Bold, Reset))
 	}
 
-	leftBox := drawBox("GCP Modules [1-9]", FgCyan, sideLines, leftW, bodyH)
+	leftBox := drawBox("GCP Modules [0-9]", FgCyan, sideLines, leftW, bodyH)
 
 	// 3. RIGHT PANE: Content-Aware Adaptive Split
 	numTableItems := len(a.FilteredResources())
@@ -611,7 +707,7 @@ func (a *App) RenderFrame() string {
 	}
 
 	idealTopH := numTableItems + 6
-	if a.ActiveCat == gcp.CatFinOps {
+	if a.ActiveCat == gcp.CatFinOps || a.ActiveCat == gcp.CatCrossCorrelation {
 		idealTopH = numTableItems + 8
 	}
 	minTopH := 8
@@ -637,7 +733,13 @@ func (a *App) RenderFrame() string {
 	}
 
 	var rightCombined []string
-	if a.ConfirmModal {
+	if a.ShowGateBlockedModal {
+		rightCombined = a.renderGateBlockedModal(rightW, bodyH)
+	} else if a.ShowBreakGlassModal {
+		rightCombined = a.renderBreakGlassModal(rightW, bodyH)
+	} else if a.ShowGatePolicyModal {
+		rightCombined = a.renderGatePolicyModal(rightW, bodyH)
+	} else if a.ConfirmModal {
 		rightCombined = a.renderConfirmModal(rightW, bodyH)
 	} else if a.ShowSSHModal {
 		rightCombined = a.renderSSHModal(rightW, bodyH)
@@ -668,13 +770,13 @@ func (a *App) RenderFrame() string {
 	} else if a.FilterMode {
 		cmdBar = fmt.Sprintf(" %sFILTER (type to search, Enter/Esc to finish):%s %s█", FgYellow+Bold, Reset, a.FilterQuery)
 	} else if a.CommandMode {
-		cmdBar = fmt.Sprintf(" %sCOMMAND (:proj, :run, :iam, :gke, :sql, :sec, :net, :ai, :cost, :diff, :ssh, :iap, :tf, :q):%s :%s█", FgCyan+Bold, Reset, a.CommandQuery)
+		cmdBar = fmt.Sprintf(" %sCOMMAND (:corr, :lock, :unlock, :gate, :proj, :run, :iam, :gke, :sql, :sec, :net, :ai, :cost, :diff, :q):%s :%s█", FgCyan+Bold, Reset, a.CommandQuery)
 	} else {
 		cmdBar = " " + FgCyan + Bold + "STATUS:" + Reset + " " + a.StatusBanner
 	}
 
-	keysBar := fmt.Sprintf(" %s[j/k]%s Nav %s[1-9]%s Mod %s[s/S]%s SSH/IAP-Tunnel %s[Ctrl+F]%s FullscreenPTY %s[t]%s 1:1-Terraform %s[P]%s ChooseProject %s[b]%s BlockFW %s[f]%s Fix %s[w]%s Export.tf %s[?]%s Help",
-		FgYellow, Reset, FgYellow, Reset, FgGreen+Bold, Reset, FgCyan+Bold, Reset, FgCyan+Bold, Reset, FgYellow+Bold, Reset, FgRed+Bold, Reset, FgGreen+Bold, Reset, FgGreen, Reset, FgYellow+Bold, Reset)
+	keysBar := fmt.Sprintf(" %s[0]%s Cross-Corr %s[1-9]%s Mod %s[c]%s TF↔VPC-SC↔IAM↔Cost %s[G/L/U]%s ProdGate %s[s/S]%s SSH/IAP %s[t/w]%s Terraform %s[P]%s Project %s[b/f/r]%s Actions %s[?]%s Help",
+		FgMagenta+Bold, Reset, FgYellow, Reset, FgCyan+Bold, Reset, FgRed+Bold, Reset, FgGreen+Bold, Reset, FgCyan+Bold, Reset, FgYellow+Bold, Reset, FgOrange+Bold, Reset, FgYellow+Bold, Reset)
 
 	screen = append(screen, BgActive+padOrTrunc(cmdBar, w)+Reset)
 	screen = append(screen, BgHeader+padOrTrunc(keysBar, w)+Reset)
@@ -741,6 +843,163 @@ func (a *App) renderProjectSelectorModal(width, height int) []string {
 		BgSuccess+FgGreen+Bold, Reset, FgYellow+Bold, Reset, BgAlert+FgRed+Bold, Reset))
 
 	return drawBox("Choose GCP Project [P]", FgYellow, lines, width, height)
+}
+
+func (a *App) renderGateBlockedModal(width, height int) []string {
+	innerW := width - 6
+	if innerW < 30 {
+		innerW = 30
+	}
+	act := a.BlockedAction
+	dec := a.BlockedDecision
+	lines := []string{
+		"",
+		BgAlert + FgRed + Bold + "  🔒 UNIVERSAL \"PROD UNWRITABLE\" GATE — WRITE OPERATION BLOCKED  " + Reset,
+		FgGray + "  " + strings.Repeat("─", maxInt(10, innerW-2)) + Reset,
+		"",
+		fmt.Sprintf("  %sTarget Project :%s %s%s%s (%s)", FgCyan+Bold, Reset, FgYellow+Bold, a.State.ProjectID, Reset, a.State.ActiveAccount),
+		fmt.Sprintf("  %sOperation Class:%s %s%s%s", FgCyan+Bold, Reset, FgRed+Bold, dec.OpClass, Reset),
+		fmt.Sprintf("  %sTarget Resource:%s %s", FgCyan+Bold, Reset, act.ResourceName),
+		fmt.Sprintf("  %sBlocked Action :%s %s", FgCyan+Bold, Reset, act.Description),
+		fmt.Sprintf("  %sPolicy Reason  :%s %s%s%s", FgCyan+Bold, Reset, FgYellow, dec.LockedBy, Reset),
+	}
+	if act.Command != "" {
+		lines = append(lines,
+			"",
+			FgWhite+Bold+"  Intercepted Mutating / Privileged Command:"+Reset,
+			"    $ "+FgRed+act.Command+Reset,
+		)
+	}
+	lines = append(lines,
+		"",
+		FgCyan+Bold+"  Universal Gate Coverage (ALL GCP Services — NOT Only Cloud SQL):"+Reset,
+	)
+	for _, sc := range gcp.CoveredWriteScopes {
+		lines = append(lines, "    • "+FgWhite+sc+Reset)
+	}
+	lines = append(lines, "", FgGray+"  "+strings.Repeat("─", maxInt(10, innerW-2))+Reset)
+	if dec.CanUnlock {
+		lines = append(lines, fmt.Sprintf("  Press %s[U]%s Break-Glass Unlock (requires exact Project ID + TTL) │ %s[G]%s Gate Policy & Audit │ %s[Esc / Enter]%s Dismiss",
+			FgYellow+Bold, Reset, FgCyan+Bold, Reset, BgSuccess+FgGreen+Bold, Reset))
+	} else {
+		lines = append(lines, fmt.Sprintf("  %s--read-only mode is immutable (break-glass disabled).%s Press %s[G]%s Gate Policy │ %s[Esc / Enter]%s Dismiss",
+			FgRed+Bold, Reset, FgCyan+Bold, Reset, BgSuccess+FgGreen+Bold, Reset))
+	}
+	return drawBox("🔒 Universal Prod Unwritable Gate (Blocked)", FgRed, wrapAnsiLines(lines, innerW), width, height)
+}
+
+func (a *App) renderBreakGlassModal(width, height int) []string {
+	innerW := width - 6
+	if innerW < 30 {
+		innerW = 30
+	}
+	projCursor := " "
+	reasonCursor := " "
+	projStyle := FgWhite
+	reasonStyle := FgWhite
+	if a.BreakGlassFocus == 0 {
+		projCursor = FgYellow + Bold + ">" + Reset
+		projStyle = BgSelect + FgWhite + Bold
+	} else {
+		reasonCursor = FgYellow + Bold + ">" + Reset
+		reasonStyle = BgSelect + FgWhite + Bold
+	}
+	ttlStr := "5m0s"
+	if a.State.WriteGate != nil {
+		ttlStr = a.State.WriteGate.BreakGlassTTL.Round(time.Second).String()
+	}
+	lines := []string{
+		"",
+		FgYellow + Bold + "  🔓 BREAK-GLASS EMERGENCY UNLOCK (TIME-BOXED PRODUCTION WRITE WINDOW)" + Reset,
+		FgGray + "  " + strings.Repeat("─", maxInt(10, innerW-2)) + Reset,
+		"",
+		fmt.Sprintf("  You are requesting temporary write/shell access across ALL GCP services on %s%s%s.", FgRed+Bold, a.State.ProjectID, Reset),
+		fmt.Sprintf("  Auto-relock TTL: %s%s%s (also re-locks immediately on %s[L]%s or project switch %s[P]%s).", FgCyan+Bold, ttlStr, Reset, FgYellow+Bold, Reset, FgYellow+Bold, Reset),
+		"",
+		fmt.Sprintf("  %s %s1. Type exact Project ID (%s):%s", projCursor, FgCyan+Bold, a.State.ProjectID, Reset),
+		fmt.Sprintf("       %s %s█ %s", projStyle, a.BreakGlassInput, Reset),
+		"",
+		fmt.Sprintf("  %s %s2. Incident / Ticket Reason (optional, Tab to switch field):%s", reasonCursor, FgCyan+Bold, Reset),
+		fmt.Sprintf("       %s %s %s", reasonStyle, a.BreakGlassReason, Reset),
+	}
+	if a.BreakGlassError != "" {
+		lines = append(lines, "", "  "+BgAlert+FgRed+Bold+" ✗ "+a.BreakGlassError+" "+Reset)
+	}
+	lines = append(lines,
+		"",
+		FgGray+"  "+strings.Repeat("─", maxInt(10, innerW-2))+Reset,
+		fmt.Sprintf("  Press %s[Enter]%s Authorize Break-Glass │ %s[Tab]%s Next Field │ %s[Esc]%s Cancel (Keep Locked)",
+			BgSuccess+FgGreen+Bold, Reset, FgYellow+Bold, Reset, BgAlert+FgRed+Bold, Reset),
+	)
+	return drawBox("🔓 Break-Glass Unlock Confirmation [U]", FgYellow, wrapAnsiLines(lines, innerW), width, height)
+}
+
+func (a *App) renderGatePolicyModal(width, height int) []string {
+	innerW := width - 6
+	if innerW < 30 {
+		innerW = 30
+	}
+	locked, strictRO, isProd, lockReason, rem, blocked := a.State.WriteGate.StatusSnapshot()
+	modeStr := FgGreen + Bold + "NON-PROD WRITABLE" + Reset
+	switch {
+	case strictRO:
+		modeStr = BgAlert + FgRed + Bold + " STRICT READ-ONLY (--read-only, IMMUTABLE) " + Reset
+	case locked && isProd:
+		modeStr = BgAlert + FgRed + Bold + " PROD UNWRITABLE (AUTO-LOCKED ACROSS ALL SERVICES) " + Reset
+	case locked:
+		modeStr = BgAlert + FgYellow + Bold + " MANUALLY WRITE-LOCKED (ALL SERVICES) " + Reset
+	case rem > 0:
+		modeStr = FgYellow + Bold + fmt.Sprintf(" BREAK-GLASS UNLOCKED (%s remaining) ", rem.Round(time.Second)) + Reset
+	}
+
+	signals := "none (non-prod project)"
+	if sigs := a.State.WriteGate.ProdSignalsSnapshot(); len(sigs) > 0 {
+		signals = strings.Join(sigs, ", ")
+	}
+	lines := []string{
+		"",
+		FgCyan + Bold + "  🛡️  UNIVERSAL \"PROD UNWRITABLE\" GATE — POLICY & AUDIT LOG" + Reset,
+		FgGray + "  " + strings.Repeat("─", maxInt(10, innerW-2)) + Reset,
+		fmt.Sprintf("  • Active Project      : %s%s%s", FgYellow+Bold, a.State.ProjectID, Reset),
+		fmt.Sprintf("  • Current Gate Mode   : %s", modeStr),
+		fmt.Sprintf("  • Prod Signals        : %s", signals),
+		fmt.Sprintf("  • Lock Reason         : %s", lockReason),
+		fmt.Sprintf("  • Blocked Write Count : %s%d intercepted operation(s)%s", FgRed+Bold, blocked, Reset),
+		"",
+		FgWhite + Bold + "  Protected Service Domains (Universal Beyond Cloud SQL):" + Reset,
+	}
+	for _, sc := range gcp.CoveredWriteScopes {
+		lines = append(lines, "    ✓ "+FgGreen+sc+Reset)
+	}
+
+	events := a.State.WriteGate.AuditEvents()
+	lines = append(lines, "", FgPurple+Bold+fmt.Sprintf("  Recent Gate Audit Trail (%d events):", len(events))+Reset)
+	if len(events) == 0 {
+		lines = append(lines, "    "+FgGray+"No gate transitions or blocked write attempts recorded yet."+Reset)
+	} else {
+		for i, ev := range events {
+			if i >= 6 {
+				break
+			}
+			evColor := FgCyan
+			if ev.EventType == "BLOCKED" {
+				evColor = FgRed + Bold
+			} else if ev.EventType == "UNLOCKED" || ev.EventType == "ALLOWED_BREAK_GLASS" {
+				evColor = FgYellow + Bold
+			} else if ev.EventType == "LOCKED" || ev.EventType == "AUTO_LOCKED" {
+				evColor = FgGreen + Bold
+			}
+			lines = append(lines, fmt.Sprintf("    %s [%s%-12s%s] (%s) %s — %s",
+				FgGray+ev.Timestamp.Format("15:04:05")+Reset, evColor, ev.EventType, Reset, ev.OpClass, ev.Resource, ev.Reason))
+		}
+	}
+	lines = append(lines,
+		"",
+		FgGray+"  "+strings.Repeat("─", maxInt(10, innerW-2))+Reset,
+		fmt.Sprintf("  Press %s[L]%s Lock Now │ %s[U]%s Break-Glass Unlock │ %s[Esc / G]%s Close",
+			FgRed+Bold, Reset, FgYellow+Bold, Reset, FgCyan+Bold, Reset),
+	)
+	return drawBox("🛡️ Universal Prod Unwritable Gate Policy [G]", FgCyan, wrapAnsiLines(lines, innerW), width, height)
 }
 
 func (a *App) renderConfirmModal(width, height int) []string {
@@ -883,6 +1142,104 @@ func (a *App) renderTopRightTable(width, height int) []string {
 		innerW = 40
 	}
 	var rows []string
+
+	// Module 0: Cross-Correlation Matrix (Terraform ↔ VPC-SC ↔ IAM ↔ Cost)
+	if a.ActiveCat == gcp.CatCrossCorrelation {
+		cs := a.State.CorrelationSummary
+		corrBanner := fmt.Sprintf("  %s⬡ 4-AXIS MATRIX:%s TF Managed:%s%d%s Drift/ClickOps:%s%d%s │ VPC-SC Enforced:%s%d%s DryRun:%s%d%s Unprot:%s%d%s │ Shared SA:%s%d%s │ Toxic:%s%d%s",
+			FgMagenta+Bold, Reset,
+			FgGreen+Bold, cs.ManagedTF, Reset,
+			FgYellow+Bold, cs.DriftedTF+cs.UnmanagedTF, Reset,
+			FgGreen+Bold, cs.VPCSCEnforced, Reset,
+			FgYellow+Bold, cs.VPCSCDryRun, Reset,
+			FgRed+Bold, cs.VPCSCUnprotected, Reset,
+			FgOrange+Bold, cs.SharedIdentityChains, Reset,
+			FgRed+Bold, cs.ToxicComboCount, Reset)
+		rows = append(rows, corrBanner)
+		rows = append(rows, FgGray+" "+strings.Repeat("─", innerW)+Reset)
+
+		colScore := 10
+		rem := innerW - colScore - 10
+		colRes := rem * 28 / 100
+		colTF := rem * 15 / 100
+		colVPCSC := rem * 17 / 100
+		colIAM := rem * 24 / 100
+		colCost := rem - colRes - colTF - colVPCSC - colIAM
+
+		hdr := fmt.Sprintf("  %s  %s  %s  %s  %s  %s",
+			padPlain("RESOURCE (SERVICE)", colRes),
+			padPlain("TERRAFORM", colTF),
+			padPlain("VPC-SC", colVPCSC),
+			padPlain("IAM BLAST", colIAM),
+			padPlain("COST (WASTE)", colCost),
+			"TOXIC/RISK")
+		rows = append(rows, FgGray+Bold+hdr+Reset)
+		rows = append(rows, FgGray+" "+strings.Repeat("─", innerW)+Reset)
+
+		list := a.FilteredResources()
+		if len(list) == 0 {
+			rows = append(rows, "  "+FgGray+"No correlated resources match the current filter."+Reset)
+			return drawBox(title, FgMagenta, rows, width, height)
+		}
+
+		headerRowsCount := 4
+		visibleDataRows := height - headerRowsCount - 2
+		if visibleDataRows < 1 {
+			visibleDataRows = 1
+		}
+		if a.SelectedIdx < a.TableOffset {
+			a.TableOffset = a.SelectedIdx
+		}
+		if a.SelectedIdx >= a.TableOffset+visibleDataRows {
+			a.TableOffset = a.SelectedIdx - visibleDataRows + 1
+		}
+		if a.TableOffset < 0 {
+			a.TableOffset = 0
+		}
+
+		for i := a.TableOffset; i < len(list) && len(rows)-headerRowsCount < visibleDataRows; i++ {
+			r := list[i]
+			rc := r.Correlation
+			if rc == nil {
+				continue
+			}
+			sel := "  "
+			rowStyle := ""
+			if i == a.SelectedIdx {
+				sel = FgCyan + Bold + "> " + Reset
+				rowStyle = BgSelect + FgWhite + Bold
+			}
+			tfCell := rc.Terraform.Status
+			vpcscCell := rc.VPCSC.Status
+			if rc.VPCSC.PerimeterName != "" && rc.VPCSC.PerimeterName != "NONE" && rc.VPCSC.Status != "N/A" {
+				vpcscCell += " (" + rc.VPCSC.PerimeterName + ")"
+			}
+			iamCell := rc.IAM.Summary
+			costCell := fmt.Sprintf("$%.0f/mo", rc.Cost.MonthlyCost)
+			if rc.Cost.WasteAmount > 0 {
+				costCell = fmt.Sprintf("$%.0f (-$%.0f)", rc.Cost.MonthlyCost, rc.Cost.WasteAmount)
+			}
+			scoreBadge := fmt.Sprintf("%2d ", rc.CompositeScore) + riskBadge(rc.Risk)
+			line := fmt.Sprintf("%s%s%s  %s  %s  %s  %s%s  %s",
+				sel, rowStyle,
+				padPlain(r.Name, colRes),
+				padPlain(tfCell, colTF),
+				padPlain(vpcscCell, colVPCSC),
+				padPlain(iamCell, colIAM),
+				padPlain(costCell, colCost),
+				Reset,
+				scoreBadge)
+			rows = append(rows, line)
+		}
+
+		if len(rows) < height-3 {
+			rows = append(rows, FgGray+" "+strings.Repeat("·", innerW)+Reset)
+			rows = append(rows, fmt.Sprintf("  %sLocal IaC Source:%s %s │ %sCorrelated Spend:%s $%.0f/mo (Waste -$%.0f/mo)",
+				FgCyan+Bold, Reset, cs.LocalTFSource, FgYellow+Bold, Reset, cs.CorrelatedMonthlyCost, cs.CorrelatedWaste))
+		}
+		title += fmt.Sprintf(" (%d/%d)", a.SelectedIdx+1, len(list))
+		return drawBox(title, FgMagenta, rows, width, height)
+	}
 
 	// Audit Time-Machine Table (Module 9)
 	if a.ActiveCat == gcp.CatTimeMachine {
@@ -1152,7 +1509,11 @@ func (a *App) renderBottomInspector(width, height int) []string {
 	}
 
 	var headerLines []string
-	headerLines = append(headerLines, " "+strings.Join(tabHeader, "│")+"  "+FgGray+"([ / ] Scroll, [Tab] Switch Tab)"+Reset)
+	tabBarStr := " " + strings.Join(tabHeader, "│")
+	if visibleLen(tabBarStr)+34 <= innerW {
+		tabBarStr += "  " + FgGray + "([ / ] Scroll, [Tab] Switch Tab)" + Reset
+	}
+	headerLines = append(headerLines, tabBarStr)
 	headerLines = append(headerLines, FgGray+" "+strings.Repeat("─", innerW)+Reset)
 
 	// Dedicated Inline Terminal Renderer
@@ -1389,10 +1750,16 @@ func (a *App) renderBottomInspector(width, height int) []string {
 		contentLines = append(contentLines, fmt.Sprintf(" %sgcloud CLI:%s $ %s%s%s", FgYellow+Bold, Reset, FgGreen, res.GcloudCmd, Reset))
 
 	case TabTerraform:
-		contentLines = append(contentLines, fmt.Sprintf(" %s🏗️  1:1 REVERSE-ENGINEERED TERRAFORM HCL (LIVE STATE OF '%s') — Press [w] to save .tf file:%s", FgGreen+Bold, res.Name, Reset))
+		hclSource := res.TerraformHCL
+		tfHeading := fmt.Sprintf(" %s🏗️  1:1 REVERSE-ENGINEERED TERRAFORM HCL (LIVE STATE OF '%s') — Press [w] to save .tf file:%s", FgGreen+Bold, res.Name, Reset)
+		if a.ActiveCat == gcp.CatCrossCorrelation && res.Correlation != nil && res.Correlation.UnifiedTerraformHCL != "" {
+			hclSource = res.Correlation.UnifiedTerraformHCL
+			tfHeading = fmt.Sprintf(" %s⬡ UNIFIED 4-AXIS TERRAFORM PATCH (RESOURCE + VPC-SC + IAM + FINOPS FOR '%s') — Press [w] to save .tf:%s", FgMagenta+Bold, res.Name, Reset)
+		}
+		contentLines = append(contentLines, tfHeading)
 		contentLines = append(contentLines, fmt.Sprintf(" %s(Use [ and ] to scroll Terraform block)%s", FgGray, Reset))
 		contentLines = append(contentLines, "")
-		for _, hl := range strings.Split(res.TerraformHCL, "\n") {
+		for _, hl := range strings.Split(hclSource, "\n") {
 			trimmed := strings.TrimSpace(hl)
 			color := FgWhite
 			if strings.HasPrefix(trimmed, "#") {
@@ -1406,6 +1773,95 @@ func (a *App) renderBottomInspector(width, height int) []string {
 			}
 			contentLines = append(contentLines, "   "+color+hl+Reset)
 		}
+
+	case TabCorrelation:
+		rc := res.Correlation
+		if rc == nil {
+			contentLines = append(contentLines, "   "+FgGray+"No cross-correlation data available for this overview card. Select a resource row or press [0] for the full matrix."+Reset)
+			break
+		}
+		contentLines = append(contentLines, fmt.Sprintf(" %s⬡ CROSS-CORRELATION GRAPH (Terraform ↔ VPC-SC ↔ IAM ↔ Cost) — Composite Risk Score: %d/100 (%s)%s",
+			FgMagenta+Bold, rc.CompositeScore, rc.Risk, Reset))
+		for _, gl := range rc.CorrelationGraph {
+			contentLines = append(contentLines, " "+FgCyan+gl+Reset)
+		}
+		contentLines = append(contentLines, "")
+
+		// Axis 1: Terraform
+		tfCol := FgGreen + Bold
+		if rc.Terraform.Status == "DRIFTED" {
+			tfCol = FgRed + Bold
+		} else if rc.Terraform.Status == "UNMANAGED" {
+			tfCol = FgOrange + Bold
+		} else if rc.Terraform.Status == "DECLARED" {
+			tfCol = FgYellow + Bold
+		}
+		contentLines = append(contentLines, fmt.Sprintf(" %s[1/4] TERRAFORM (IaC & Drift):%s %s%s%s  │  %s",
+			FgWhite+Bold, Reset, tfCol, rc.Terraform.Status, Reset, rc.Terraform.Address))
+		contentLines = append(contentLines, fmt.Sprintf("       Summary : %s", rc.Terraform.Summary))
+		if rc.Terraform.SourceFile != "" {
+			contentLines = append(contentLines, fmt.Sprintf("       Source  : %s", rc.Terraform.SourceFile))
+		}
+		for _, df := range rc.Terraform.DriftFields {
+			contentLines = append(contentLines, fmt.Sprintf("       %s✗ Drift : %s%s", FgRed, df, Reset))
+		}
+		if rc.Terraform.ImportCmd != "" {
+			contentLines = append(contentLines, fmt.Sprintf("       Import  : $ %s%s%s", FgGreen, rc.Terraform.ImportCmd, Reset))
+		}
+		contentLines = append(contentLines, "")
+
+		// Axis 2: VPC-SC
+		vpcCol := FgGreen + Bold
+		if rc.VPCSC.Status == "UNPROTECTED" {
+			vpcCol = FgRed + Bold
+		} else if rc.VPCSC.Status == "DRY-RUN" {
+			vpcCol = FgYellow + Bold
+		}
+		contentLines = append(contentLines, fmt.Sprintf(" %s[2/4] VPC SERVICE CONTROLS (Data Exfiltration Boundary):%s %s%s%s  │  API: %s",
+			FgWhite+Bold, Reset, vpcCol, rc.VPCSC.Status, Reset, rc.VPCSC.APIService))
+		contentLines = append(contentLines, fmt.Sprintf("       Perimeter: %s  │  %s", rc.VPCSC.PerimeterName, rc.VPCSC.Summary))
+		contentLines = append(contentLines, "")
+
+		// Axis 3: IAM
+		iamCol := FgGreen + Bold
+		if rc.IAM.Risk == gcp.RiskCritical {
+			iamCol = FgRed + Bold
+		} else if rc.IAM.Risk == gcp.RiskHigh {
+			iamCol = FgOrange + Bold
+		} else if rc.IAM.Risk == gcp.RiskMedium {
+			iamCol = FgYellow + Bold
+		}
+		contentLines = append(contentLines, fmt.Sprintf(" %s[3/4] IAM IDENTITY & BLAST RADIUS:%s %s%s%s  │  Principal: %s",
+			FgWhite+Bold, Reset, iamCol, rc.IAM.Risk, Reset, rc.IAM.Principal))
+		contentLines = append(contentLines, fmt.Sprintf("       Posture  : %s", rc.IAM.Summary))
+		if rc.IAM.GrantedPermsCount > 0 {
+			contentLines = append(contentLines, fmt.Sprintf("       Perms    : ~%d granted vs ~%d used (%.1f%% excess)", rc.IAM.GrantedPermsCount, rc.IAM.UsedPermsCount, rc.IAM.ExcessPct))
+		}
+		if len(rc.IAM.SharedWith) > 0 {
+			contentLines = append(contentLines, fmt.Sprintf("       %s🔀 Shared SA Lateral Peers:%s %s", FgRed+Bold, Reset, strings.Join(rc.IAM.SharedWith, ", ")))
+		}
+		contentLines = append(contentLines, "")
+
+		// Axis 4: Cost
+		contentLines = append(contentLines, fmt.Sprintf(" %s[4/4] FINOPS & COST ATTRIBUTION:%s %s", FgWhite+Bold, Reset, rc.Cost.Summary))
+		contentLines = append(contentLines, fmt.Sprintf("       Resource Burn: $%.2f/mo (%.1f%% of project bill) │ Reclaimable Waste: -$%.2f/mo │ Correlated SA Chain: $%.2f/mo",
+			rc.Cost.MonthlyCost, rc.Cost.ShareOfBillPct, rc.Cost.WasteAmount, rc.Cost.ChainMonthlyCost))
+		contentLines = append(contentLines, "")
+
+		// Multi-Axis Toxic Combinations
+		if len(rc.ToxicCombos) > 0 {
+			contentLines = append(contentLines, FgRed+Bold+fmt.Sprintf(" 🔥 MULTI-AXIS TOXIC COMBINATIONS (%d DETECTED):", len(rc.ToxicCombos))+Reset)
+			for _, tc := range rc.ToxicCombos {
+				contentLines = append(contentLines, fmt.Sprintf("   • [%s] %s%s%s (%s)", tc.ID, FgRed+Bold, tc.Title, Reset, strings.Join(tc.Axes, " × ")))
+				contentLines = append(contentLines, fmt.Sprintf("     Impact     : %s", tc.Description))
+				contentLines = append(contentLines, fmt.Sprintf("     Remediation: %s%s%s", FgGreen, tc.Remediation, Reset))
+			}
+		} else {
+			contentLines = append(contentLines, FgGreen+Bold+" ✅ No multi-axis toxic combinations detected for this resource."+Reset)
+		}
+		contentLines = append(contentLines, "")
+		contentLines = append(contentLines, fmt.Sprintf(" %sTip:%s Press %s[w]%s to export the Unified 4-Axis Terraform Patch (Resource + VPC-SC + IAM + FinOps), or %s[0]%s for full matrix.",
+			FgCyan+Bold, Reset, FgGreen+Bold, Reset, FgMagenta+Bold, Reset))
 
 	case TabLogsAI:
 		contentLines = append(contentLines, FgMagenta+Bold+" ENGINEER & SRE ADVISOR:"+Reset)
@@ -1558,43 +2014,45 @@ func (a *App) renderHelpModal(width, height int) []string {
 			"    PgUp / PgDn         Page-scroll main resource table up / down (or Ctrl+U / Ctrl+D)",
 			"    [ / ]               Scroll bottom X-Ray Inspector pane up / down",
 			"    ←/→ or h/l          Switch to previous / next GCP module in the left sidebar",
-			"    1 - 9               Jump directly to GCP Module 1..9",
+			"    0 / 1 - 9           Jump directly to [0] Cross-Correlation Matrix or Modules 1..9",
 			"    Tab                 Cycle bottom X-Ray Inspector tabs for the current module",
-			"    v/s/y/z/t/a         Jump directly to Inspector sub-tab (v:Overview, s:Inline Terminal, y:CloudRun YAML, t:1:1 Terraform, a:Cloud Logs)",
-			"    /                   Open live fuzzy search filter across resource names, regions, kinds & statuses",
-			"    :                   Open k9s-style Command Palette (:proj, :run, :iam, :gke, :sql, :sec, :net, :ai, :cost, :diff, :iap)",
+			"    c/v/s/y/z/t/a       Jump to Inspector tab (c:TF↔VPC-SC↔IAM↔Cost, v:Overview, s:PTY, y:YAML, t:Terraform, a:Logs)",
+			"    /                   Open live fuzzy search filter across resource names, TF/VPC-SC/IAM status & regions",
+			"    :                   Command Palette (:corr, :lock, :unlock, :gate, :proj, :run, :iam, :gke, :sql, :net, :cost, :diff)",
 			"",
-			FgGreen+Bold+"  1-KEYSTROKE ENGINEER ACTIONS"+Reset,
-			"    s / e / Enter       Open Embedded Inline Terminal (on VMs: opens Direct SSH vs IAP Tunnel selector + IAP auto-setup)",
-			"    S                   Open VM SSH Mode Selector (Direct SSH, IAP Tunnel, or Configure IAP Best Practices)",
-			"    P                   Open Interactive GCP Project Selector Modal (list, search & switch projects)",
-			"    t                   View 1:1 Reverse-Engineered Terraform HCL mapped from live GCP state (press [w] to save .tf)",
-			"    y                   View live Knative service.yaml for Cloud Run & Cloud Functions (Module [1])",
-			"    b                   IMMEDIATELY BLOCK (disable) or re-enable a VPC Firewall Rule in Module [6]",
-			"    f                   Apply Security / Least-Privilege / FinOps remediation (opens [y/N] confirmation modal)",
-			"    r                   Rollback Cloud Run traffic or execute Undo/Revert command for a Cloud Audit Log event",
+			FgRed+Bold+"  UNIVERSAL \"PROD UNWRITABLE\" GATE (ALL GCP SERVICES BEYOND CLOUD SQL)"+Reset,
+			"    G                   Open Universal Prod Unwritable Gate Policy & Audit Log Modal",
+			"    L                   Immediately LOCK all writes/shells/proxies across ALL GCP services",
+			"    U                   Open Break-Glass Unlock Modal (type exact Project ID for time-boxed TTL; disabled in --read-only)",
+			"",
+			FgGreen+Bold+"  1-KEYSTROKE ENGINEER ACTIONS (GUARDED BY PROD UNWRITABLE GATE)"+Reset,
+			"    s / e / Enter       Open Embedded Inline Terminal (VM SSH/IAP, GKE kubectl, SQL, GCS) — gated in prod",
+			"    P                   Interactive GCP Project Selector Modal (auto re-locks prod gate on switch!)",
+			"    t / w               View / Export 1:1 Terraform or Unified 4-Axis Patch (.tf local write — always allowed)",
+			"    b / f / r / p / x   Block FW [b], Auto-Fix [f], Rollback [r], Proxy [p], Live Secret Unmask [x] — gated in prod",
 		)
 	case 1:
 		lines = append(lines,
-			FgCyan+Bold+"  COMPLETE GUIDE TO THE 9 GCP COCKPIT MODULES"+Reset,
-			"    [1 :run]  Cloud Run & Functions   View env vars, full Knative service.yaml [y], inline HTTP probe/shell [s] & 1:1 Terraform [t].",
-			"    [2 :iam]  IAM Policies & Roles    Plain-English breakdown of WHO has access, WHAT their role allows, blast radius & 1-key revoke [f].",
-			"    [3 :gke]  GKE & Compute VMs       Embedded Inline SSH Terminal [s]/[e] right inside the bottom pane + 1:1 VM Terraform [t].",
-			"    [4 :sql]  Cloud SQL & Storage     Inline GCS Bucket file browser ('ls -l', 'du', 'cat <file>') & Cloud SQL console [s]/[e].",
-			"    [5 :sec]  Secrets & KMS Vault     Audit Secret Manager rotation policies, creation timestamps & decrypt live payloads [x].",
-			"    [6 :net]  VPC, NAT & Firewalls    Inspect exposed ports/CIDRs, IMMEDIATELY BLOCK rules [b], or lock 0.0.0.0/0 to Google IAP [f].",
-			"    [7 :ai]   Vertex AI & GenAI       Detect enabled Vertex/Gemini APIs & export 1:1 google_project_service Terraform [t].",
-			"    [8 :cost] FinOps & Cost Guide     Clean monthly cost breakdown across all project resources, waste analysis & 1-key savings [f].",
-			"    [9 :diff] Audit Time-Machine      Who changed what & when, toggle full raw Audit Log JSON [e], or run context-aware Revert CLI [r].",
+			FgCyan+Bold+"  COMPLETE GUIDE TO ALL 10 GCP COCKPIT MODULES (UNIFIED + SINGLE-SERVICE)"+Reset,
+			"    [0 :corr] Cross-Correlation       Unified Terraform ↔ VPC-SC ↔ IAM ↔ Cost Matrix, Toxic Combinations & 4-Axis Patch [w].",
+			"    [1 :run]  Cloud Run & Functions   View env vars, full Knative service.yaml [y], inline shell [s], [c] correlation & [t] HCL.",
+			"    [2 :iam]  IAM Policies & Roles    Plain-English WHO/WHAT/blast-radius audit, shared SA chains [c] & 1-key revoke [f].",
+			"    [3 :gke]  GKE & Compute VMs       Embedded Inline SSH Terminal [s]/[S] (Direct/IAP) + 1:1 VM Terraform [t].",
+			"    [4 :sql]  Cloud SQL & Storage     Inline GCS Bucket explorer & Cloud SQL console [s]/[e] + VPC-SC perimeter check [c].",
+			"    [5 :sec]  Secrets & KMS Vault     Audit Secret Manager rotation policies & gated live payload decrypt [x].",
+			"    [6 :net]  VPC, FW & VPC-SC        VPC Firewall rules ([b] block, [f] IAP lock) + live VPC-SC Service Perimeters.",
+			"    [7 :ai]   Vertex AI & GenAI       Detect enabled Vertex/Gemini APIs, token burn, VPC-SC & Model Armor guardrails.",
+			"    [8 :cost] FinOps & Cost Guide     Cloud Billing burn rate, service spend bars, correlated chain cost & savings [f].",
+			"    [9 :diff] Audit Time-Machine      Who changed what & when, full raw Audit Log JSON [e] & gated Revert CLI [r].",
 		)
 	case 2:
 		lines = append(lines,
 			FgCyan+Bold+"  PRACTICAL WORKFLOW EXAMPLES"+Reset,
-			"    • Inline SSH on a Compute VM       : Go to [3 :gke], select VM, press [s] or [e], type 'whoami' or 'df -h' & press [Enter] inline!",
-			"    • Reverse-Engineer 1:1 Terraform   : Select any VM, Bucket, SQL, GKE, or Firewall rule and press [t] (then [w] to save .tf)",
-			"    • List & Switch GCP Projects       : Press [P] (or type :proj) to open the Project Selector Modal, filter, and press [Enter]",
-			"    • Browse Files in a GCS Bucket     : Go to [4 :sql], select gs://bucket, press [s] or [e] to run 'ls -l' or 'cat file.txt' inline",
-			"    • Immediately Block a Firewall Rule: Go to [6 :net], select firewall rule, press [b] -> [y] to disable it immediately in GCP",
+			"    • Cross-Correlate Whole Project    : Press [0] (or :corr) to rank all resources by Terraform × VPC-SC × IAM × Cost risk!",
+			"    • Export Unified 4-Axis Patch      : In [0 :corr] or [c] tab, press [w] to write <resource>-correlated.tf (TF+VPC-SC+IAM+Cost)",
+			"    • Inspect Local Terraform Drift    : Launch with `lazygcp --tf-dir ./infra` to match live GCP against tfstate & *.tf files",
+			"    • Strict Immutable Read-Only Mode  : Launch with `lazygcp --read-only` to enforce unwritable mode across ALL GCP services",
+			"    • Break-Glass Emergency Prod Fix   : Press [U], type exact Project ID + ticket reason to unlock for 5m; press [L] to re-lock",
 		)
 	}
 
