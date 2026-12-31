@@ -4,11 +4,58 @@ import "time"
 
 // BuildMockState constructs a rich, realistic production GCP state for instant demo/sandbox exploration.
 func BuildMockState(detectedProject, detectedAccount string) *ProjectState {
+	return BuildMockStateWithOptions(detectedProject, detectedAccount, FetchOptions{
+		GateOpts: DefaultWriteGateOptions(),
+	})
+}
+
+// BuildMockStateWithOptions constructs the demo GCP state with custom Terraform directory and WriteGate options.
+func BuildMockStateWithOptions(detectedProject, detectedAccount string, opts FetchOptions) *ProjectState {
 	if detectedProject == "" {
 		detectedProject = "acme-fintech-prod-01"
 	}
 	if detectedAccount == "" {
 		detectedAccount = "damian@gde-cloud.dev"
+	}
+	projectNumber := "104928192014"
+	orgID := "918273645012"
+	projLabels := map[string]string{
+		"tier": "pci-fintech",
+	}
+	if isProd, _ := DetectProdProject(detectedProject, nil); isProd {
+		projLabels["env"] = "prod"
+		projLabels["prod-unwritable"] = "true"
+	} else {
+		projLabels["env"] = "nonprod"
+	}
+
+	vpcscPerimeters := []VPCSCPerimeter{
+		{
+			Name:                  "prod_core_sql_perimeter",
+			Title:                 "prod-core-sql-perimeter",
+			PolicyName:            "accessPolicies/774819204112",
+			Type:                  "PERIMETER_TYPE_REGULAR",
+			Mode:                  "ENFORCED",
+			EnforcedProjects:      []string{"projects/" + projectNumber},
+			EnforcedServices:      []string{"sqladmin.googleapis.com"},
+			VPCAccessibleServices: []string{"RESTRICTED-SERVICES"},
+			IngressRulesCount:     1,
+			EgressRulesCount:      0,
+			Description:           "Enforced VPC-SC perimeter protecting only Cloud SQL Admin API (Cloud Run, GCS, Secrets & Vertex AI are NOT enforced).",
+		},
+		{
+			Name:                  "prod_data_ai_dryrun",
+			Title:                 "prod-data-ai-dryrun",
+			PolicyName:            "accessPolicies/774819204112",
+			Type:                  "PERIMETER_TYPE_REGULAR",
+			Mode:                  "DRY-RUN",
+			DryRunProjects:        []string{"projects/" + projectNumber},
+			DryRunServices:        []string{"storage.googleapis.com", "secretmanager.googleapis.com", "aiplatform.googleapis.com"},
+			VPCAccessibleServices: []string{"RESTRICTED-SERVICES"},
+			IngressRulesCount:     2,
+			EgressRulesCount:      1,
+			Description:           "Audit-only DRY-RUN VPC-SC spec for GCS, Secret Manager & Vertex AI — exfiltration is logged but NOT blocked!",
+		},
 	}
 
 	resources := []GCPResource{
@@ -435,6 +482,7 @@ resource "google_iam_workload_identity_pool_provider" "github_oidc" {
 			Risk:        RiskCritical,
 			MonthlyCost: 195.00,
 			WasteAmount: 195.00,
+			ServiceAcct: "104928192-compute@developer.gserviceaccount.com",
 			Summary:     "POWERED ON (RUNNING) • Public IP 34.77.118.42 • Port 22 open to 0.0.0.0/0 • Press [s] for Inline SSH",
 			Metrics: map[string]string{
 				"Power State":  "POWERED ON (RUNNING) — Inline SSH Ready",
@@ -605,12 +653,12 @@ resource "google_compute_firewall" "allow_iap_ssh" {
 			WasteAmount: 140.00,
 			Summary:     "INGRESS ALLOW on tcp:22, tcp:3389 from 0.0.0.0/0 • Press [b] to Immediately Quarantine & Block",
 			Metrics: map[string]string{
-				"Network":           "prod-vpc",
-				"Direction & Act":   "INGRESS / ALLOW (Priority: 1000)",
-				"Allowed Ports":     "tcp:22, tcp:3389",
-				"Source CIDRs":      "0.0.0.0/0 (Public Internet!)",
-				"Target Tags":       "ALL INSTANCES IN VPC",
-				"Emergency Action":  "Press [b] to quarantine rule (--action=DENY --priority=100)",
+				"Network":          "prod-vpc",
+				"Direction & Act":  "INGRESS / ALLOW (Priority: 1000)",
+				"Allowed Ports":    "tcp:22, tcp:3389",
+				"Source CIDRs":     "0.0.0.0/0 (Public Internet!)",
+				"Target Tags":      "ALL INSTANCES IN VPC",
+				"Emergency Action": "Press [b] to quarantine rule (--action=DENY --priority=100)",
 			},
 			TopologyASCII: []string{
 				"  [🌍 Public Internet (0.0.0.0/0)]",
@@ -693,12 +741,12 @@ resource "google_model_armor_template" "agent_shield" {
 			WasteAmount: 0,
 			Summary:     "Account: billingAccounts/01A8F2-99C4E1-48B102 • Burn Rate: $414.07/day ($12,422/mo) • Reclaimable Waste: $8,678/mo",
 			Metrics: map[string]string{
-				"Billing Account":   "Acme Corp Production Billing (billingAccounts/01A8F2-99C4E1-48B102)",
-				"Billing Status":    "BILLING ENABLED (ACTIVE) • Currency: USD",
-				"Daily Burn Rate":   "$414.07 / day",
-				"Monthly Run-Rate":  "$12,422.20 / month (Projected Annual: $149,066 / yr)",
-				"Identified Waste":  "$8,678.00 / month ($104,136 / yr savings available)",
-				"Top Cost Drivers":  "Vertex AI ($4,820/mo) • Cloud Run ($3,798/mo) • GKE & VMs ($2,103/mo)",
+				"Billing Account":  "Acme Corp Production Billing (billingAccounts/01A8F2-99C4E1-48B102)",
+				"Billing Status":   "BILLING ENABLED (ACTIVE) • Currency: USD",
+				"Daily Burn Rate":  "$414.07 / day",
+				"Monthly Run-Rate": "$12,422.20 / month (Projected Annual: $149,066 / yr)",
+				"Identified Waste": "$8,678.00 / month ($104,136 / yr savings available)",
+				"Top Cost Drivers": "Vertex AI ($4,820/mo) • Cloud Run ($3,798/mo) • GKE & VMs ($2,103/mo)",
 			},
 			TerraformHCL: `# 💰 Google Cloud Billing Budget & 50%/90%/100% Spend Alert Guardrail
 resource "google_billing_budget" "project_monthly_budget" {
@@ -811,14 +859,114 @@ resource "google_billing_budget" "project_monthly_budget" {
 		},
 	}
 
+	// Append VPC-SC Service Perimeters into Module 6 (VPC, Firewalls & VPC-SC)
+	for _, perim := range vpcscPerimeters {
+		resources = append(resources, buildVPCSCResource(detectedProject, projectNumber, perim))
+	}
+
+	// Pre-annotate realistic demo Terraform IaC drift & ownership (overridden if --tf-dir contains local .tf/tfstate)
+	demoTFHints := map[string]TerraformCorrelation{
+		"run-checkout-api": {
+			Status:      "DRIFTED",
+			Address:     "google_cloud_run_v2_service.checkout_payment_api",
+			SourceFile:  "infra/cloud_run.tf + terraform.tfstate",
+			DriftFields: []string{"env.DB_MAX_CONNS (TF=5 vs LIVE=50)", "env.STRIPE_LIVE_SECRET_KEY (added plaintext outside TF)", "service_account (default compute SA)"},
+			Summary:     "DRIFTED (infra/cloud_run.tf): DB_MAX_CONNS & plaintext Stripe key mutated outside Terraform",
+		},
+		"run-webhook-worker": {
+			Status:     "MANAGED",
+			Address:    "google_cloud_run_v2_service.pubsub_webhook_ingestor",
+			SourceFile: "infra/webhooks.tf + terraform.tfstate",
+			Summary:    "MANAGED in infra/webhooks.tf (missing Pub/Sub DLQ in HCL)",
+		},
+		"run-invoice-pdf": {
+			Status:     "MANAGED",
+			Address:    "google_cloudfunctions2_function.invoice_pdf_renderer",
+			SourceFile: "infra/functions.tf + terraform.tfstate",
+			Summary:    "MANAGED & SYNCED in infra/functions.tf",
+		},
+		"gke-core-autopilot": {
+			Status:      "DRIFTED",
+			Address:     "google_container_cluster.gke_prod",
+			SourceFile:  "infra/gke.tf + terraform.tfstate",
+			DriftFields: []string{"master_authorized_networks_config (removed via ClickOps)", "workload_identity_config (disabled)"},
+			Summary:     "DRIFTED (infra/gke.tf): public control plane & Workload Identity disabled",
+		},
+		"gce-legacy-bastion": {
+			Status:  "UNMANAGED",
+			Address: "google_compute_instance.legacy_jumpbox_vm_01 (ClickOps)",
+			Summary: "UNMANAGED (ClickOps) — provisioned manually outside Terraform",
+		},
+		"gce-stopped-batch": {
+			Status:     "MANAGED",
+			Address:    "google_compute_instance.staging_batch_worker_02",
+			SourceFile: "infra/compute.tf + terraform.tfstate",
+			Summary:    "MANAGED in infra/compute.tf",
+		},
+		"sql-prod-orders": {
+			Status:     "MANAGED",
+			Address:    "google_sql_database_instance.prod_orders_pg16",
+			SourceFile: "infra/cloud_sql.tf + terraform.tfstate",
+			Summary:    "MANAGED in infra/cloud_sql.tf (ZONAL HA drift risk)",
+		},
+		"gcs-kyc-documents": {
+			Status:      "DRIFTED",
+			Address:     "google_storage_bucket.kyc_passports",
+			SourceFile:  "infra/storage.tf + terraform.tfstate",
+			DriftFields: []string{"public_access_prevention (TF=enforced vs LIVE=allUsers ClickOps grant!)"},
+			Summary:     "DRIFTED (infra/storage.tf): allUsers added via Console ClickOps 47m ago",
+		},
+		"sec-stripe-live": {
+			Status:     "MANAGED",
+			Address:    "google_secret_manager_secret.stripe_webhook",
+			SourceFile: "infra/secrets.tf + terraform.tfstate",
+			Summary:    "MANAGED in infra/secrets.tf (rotation block absent)",
+		},
+		"net-vpc-connector": {
+			Status:      "DRIFTED",
+			Address:     "google_compute_firewall.allow_ssh_world_0_0_0_0",
+			SourceFile:  "infra/network.tf + terraform.tfstate",
+			DriftFields: []string{"source_ranges (TF=35.235.240.0/20 vs LIVE=0.0.0.0/0 ClickOps patch!)"},
+			Summary:     "DRIFTED (infra/network.tf): source_ranges patched to 0.0.0.0/0 via ClickOps",
+		},
+		"vertex-support-agent": {
+			Status:      "DRIFTED",
+			Address:     "google_vertex_ai_endpoint.customer_support_rag_agent",
+			SourceFile:  "infra/vertex_ai.tf + terraform.tfstate",
+			DriftFields: []string{"model_armor_template (disabled)", "context_caching (disabled)"},
+			Summary:     "DRIFTED (infra/vertex_ai.tf): Model Armor & Context Caching disabled",
+		},
+		"vpcsc-prod_core_sql_perimeter": {
+			Status:     "MANAGED",
+			Address:    "google_access_context_manager_service_perimeter.prod_core_sql_perimeter",
+			SourceFile: "infra/vpc_sc.tf + terraform.tfstate",
+			Summary:    "MANAGED in infra/vpc_sc.tf (enforced for sqladmin.googleapis.com only)",
+		},
+		"vpcsc-prod_data_ai_dryrun": {
+			Status:      "DRIFTED",
+			Address:     "google_access_context_manager_service_perimeter.prod_data_ai_dryrun",
+			SourceFile:  "infra/vpc_sc.tf + terraform.tfstate",
+			DriftFields: []string{"use_explicit_dry_run_spec (stuck in DRY-RUN mode, never promoted to status)"},
+			Summary:     "DRIFTED (infra/vpc_sc.tf): perimeter stuck in DRY-RUN for GCS/Secrets/Vertex AI",
+		},
+	}
+	for i := range resources {
+		if hint, ok := demoTFHints[resources[i].ID]; ok {
+			resources[i].Correlation = &ResourceCorrelation{Terraform: hint}
+		}
+	}
+
 	var totalCost, totalWaste float64
 	for _, r := range resources {
 		totalCost += r.MonthlyCost
 		totalWaste += r.WasteAmount
 	}
 
-	return &ProjectState{
+	state := &ProjectState{
 		ProjectID:          detectedProject,
+		ProjectNumber:      projectNumber,
+		ProjectLabels:      projLabels,
+		OrgID:              orgID,
 		ProjectList:        []string{detectedProject, "acme-fintech-staging-02", "acme-ai-sandbox-labs", "gcp-dojo-chaos-arena"},
 		Region:             "europe-west1",
 		ActiveAccount:      detectedAccount,
@@ -834,6 +982,11 @@ resource "google_billing_budget" "project_monthly_budget" {
 		ActiveTunnels:      make(map[string]string),
 		Resources:          resources,
 		AuditTimeline:      auditEvents,
+		VPCSCPerimeters:    vpcscPerimeters,
 		LastSync:           time.Now(),
 	}
+
+	state.WriteGate = NewWriteGateState(state.ProjectID, state.ActiveAccount, state.ProjectLabels, opts.GateOpts)
+	BuildCrossCorrelations(state, opts.TFDir)
+	return state
 }

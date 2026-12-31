@@ -18,6 +18,16 @@ var radarFrames = []string{
 
 // BootWithAnimation renders a full-screen animated cockpit initialization sequence while querying live GCP APIs in parallel.
 func BootWithAnimation(overrideProject string, useDemo bool) (*gcp.ProjectState, error) {
+	return BootWithAnimationOptions(gcp.FetchOptions{
+		OverrideProject: overrideProject,
+		TFDir:           ".",
+		GateOpts:        gcp.DefaultWriteGateOptions(),
+	}, useDemo)
+}
+
+// BootWithAnimationOptions renders the boot sequence with full FetchOptions (Terraform dir & Universal Prod Gate).
+func BootWithAnimationOptions(opts gcp.FetchOptions, useDemo bool) (*gcp.ProjectState, error) {
+	overrideProject := opts.OverrideProject
 	var (
 		state   *gcp.ProjectState
 		loadErr error
@@ -29,10 +39,13 @@ func BootWithAnimation(overrideProject string, useDemo bool) (*gcp.ProjectState,
 	go func() {
 		if useDemo {
 			proj, acct := gcp.TryDetectGcloudProject()
+			if overrideProject != "" {
+				proj = overrideProject
+			}
 			time.Sleep(550 * time.Millisecond)
-			state = gcp.BuildMockState(proj, acct)
+			state = gcp.BuildMockStateWithOptions(proj, acct, opts)
 		} else {
-			state, loadErr = gcp.FetchLiveProjectState(overrideProject)
+			state, loadErr = gcp.FetchLiveProjectStateWithOptions(opts)
 		}
 		// Ensure the boot animation completes a smooth visual sweep (at least 750ms)
 		elapsed := time.Since(startTime)
@@ -41,6 +54,13 @@ func BootWithAnimation(overrideProject string, useDemo bool) (*gcp.ProjectState,
 		}
 		close(doneCh)
 	}()
+
+	// If stdout is not a real ANSI terminal (e.g., Windows PowerShell ISE or piped stdout),
+	// skip raw ANSI screen animations so we don't print raw escape sequences.
+	if !isInteractiveConsole() {
+		<-doneCh
+		return state, loadErr
+	}
 
 	// Enter alternate screen buffer and hide cursor during boot animation
 	fmt.Print("\x1b[?1049h\x1b[?25l\x1b[2J")
@@ -105,8 +125,9 @@ func renderBootFrame(tick int, finished bool, startTime time.Time, overrideProje
 		{42, "Cloud Run Services & Cloud Functions", "run.googleapis.com + cloudfunctions v2"},
 		{58, "Live Project IAM Policy & Security Graph", "getIamPolicy + iam.v1 serviceAccounts"},
 		{72, "GKE Clusters & Compute Engine VMs", "container.v1 + compute.v1 power states"},
-		{85, "Cloud SQL, GCS Buckets & Secret Manager", "sqladmin.v1 + storage.v1 + secretmanager"},
-		{95, "VPC Firewalls, FinOps Spend & Audit Logs", "firewalls + billing.v1 + cloudaudit.v2"},
+		{82, "Cloud SQL, GCS Buckets & Secret Manager", "sqladmin.v1 + storage.v1 + secretmanager"},
+		{90, "VPC Firewalls, VPC-SC & FinOps Spend", "firewalls + accesscontextmanager + billing"},
+		{96, "Cross-Correlation & Prod Unwritable Gate", "TF ↔ VPC-SC ↔ IAM ↔ Cost + write-lock"},
 	}
 
 	var boxLines []string
@@ -178,7 +199,7 @@ func renderBootFrame(tick int, finished bool, startTime time.Time, overrideProje
 	if finished {
 		boxLines = append(boxLines, centerAnsi(BgSuccess+FgGreen+Bold+" ● TELEMETRY LOCKED — LAUNCHING COCKPIT "+Reset, innerW))
 	} else {
-		boxLines = append(boxLines, centerAnsi(FgCyan+spin+" Synchronizing live HTTP/2 streams across 9 GCP modules..."+Reset, innerW))
+		boxLines = append(boxLines, centerAnsi(FgCyan+spin+" Synchronizing live HTTP/2 streams across 10 GCP modules + Cross-Correlation..."+Reset, innerW))
 	}
 
 	boxH := len(boxLines) + 3

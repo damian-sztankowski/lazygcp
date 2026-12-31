@@ -71,9 +71,27 @@ func gcpRESTPost(rawURL, token string, payload any) ([]byte, error) {
 	return body, nil
 }
 
+// FetchOptions controls live GCP discovery, local Terraform drift correlation, and the Prod Unwritable Gate.
+type FetchOptions struct {
+	OverrideProject string
+	TFDir           string
+	GateOpts        WriteGateOptions
+}
+
 // FetchLiveProjectState connects directly to Google Cloud HTTP/2 REST APIs using a single OAuth2 token
 // (with automatic fallback to gcloud CLI if any endpoint requires special CLI handling).
 func FetchLiveProjectState(overrideProject string) (*ProjectState, error) {
+	return FetchLiveProjectStateWithOptions(FetchOptions{
+		OverrideProject: overrideProject,
+		TFDir:           ".",
+		GateOpts:        DefaultWriteGateOptions(),
+	})
+}
+
+// FetchLiveProjectStateWithOptions fetches live GCP state, VPC-SC perimeters, local Terraform correlation,
+// and initializes the Universal Prod Unwritable Gate.
+func FetchLiveProjectStateWithOptions(opts FetchOptions) (*ProjectState, error) {
+	overrideProject := opts.OverrideProject
 	var (
 		projectID string
 		account   string
@@ -114,11 +132,15 @@ func FetchLiveProjectState(overrideProject string) (*ProjectState, error) {
 	}
 
 	var (
-		mu       sync.Mutex
-		wg       sync.WaitGroup
-		allRes   []GCPResource
-		auditLog []AuditDiffEvent
-		projList []string
+		mu         sync.Mutex
+		wg         sync.WaitGroup
+		allRes     []GCPResource
+		auditLog   []AuditDiffEvent
+		projList   []string
+		projNum    string
+		projLabels map[string]string
+		orgID      string
+		perimeters []VPCSCPerimeter
 	)
 
 	addResources := func(items []GCPResource) {
@@ -130,11 +152,23 @@ func FetchLiveProjectState(overrideProject string) (*ProjectState, error) {
 		mu.Unlock()
 	}
 
-	wg.Add(9)
+	wg.Add(10)
 
 	go func() {
 		defer wg.Done()
 		projList = fetchAccessibleProjectsFast(projectID, token)
+	}()
+
+	go func() {
+		defer wg.Done()
+		pNum, pLbls, oID, perims, perimRes := fetchProjectMetaAndVPCSCFast(projectID, token)
+		mu.Lock()
+		projNum = pNum
+		projLabels = pLbls
+		orgID = oID
+		perimeters = perims
+		mu.Unlock()
+		addResources(perimRes)
 	}()
 
 	go func() {
@@ -190,6 +224,10 @@ func FetchLiveProjectState(overrideProject string) (*ProjectState, error) {
 	if len(projList) > 0 {
 		state.ProjectList = projList
 	}
+	state.ProjectNumber = projNum
+	state.ProjectLabels = projLabels
+	state.OrgID = orgID
+	state.VPCSCPerimeters = perimeters
 	state.Resources = allRes
 	state.AuditTimeline = auditLog
 
@@ -272,6 +310,13 @@ resource "google_project" %q {
 	default:
 		state.Grade = "D"
 	}
+
+	state.WriteGate = NewWriteGateState(state.ProjectID, state.ActiveAccount, state.ProjectLabels, opts.GateOpts)
+	tfDir := opts.TFDir
+	if tfDir == "" {
+		tfDir = "."
+	}
+	BuildCrossCorrelations(state, tfDir)
 
 	return state, nil
 }
@@ -1328,11 +1373,11 @@ func fetchSQLAndBucketsFast(projectID, token string) []GCPResource {
 					MonthlyCost: 95.0,
 					Summary:     fmt.Sprintf("Engine: %s • Tier: %s • IP: %s • Press [s] or [e] for Inline SQL Console", dbVer, tier, ipStr),
 					Metrics: map[string]string{
-						"1. Connection Name":   connName,
-						"2. Database Engine":   dbVer,
-						"3. Machine Tier":      tier,
-						"4. Availability Type": avail,
-						"5. IP Addresses":      ipStr,
+						"1. Connection Name":    connName,
+						"2. Database Engine":    dbVer,
+						"3. Machine Tier":       tier,
+						"4. Availability Type":  avail,
+						"5. IP Addresses":       ipStr,
 						"6. Inline SQL Console": "Press [s] or [e] to list databases/users and run SQL operations inside this pane!",
 					},
 					TerraformHCL: buildSQL1to1Terraform(projectID, s),
@@ -1505,14 +1550,14 @@ func fetchVPCAndFirewallsFast(projectID, token string) []GCPResource {
 					Risk:     risk,
 					Summary:  fmt.Sprintf("Net: %s • %s • Allowed: %s • Source: %s • Press [b] to Block immediately, [f] to lock to IAP", net, dir, portsDesc, srcStr),
 					Metrics: map[string]string{
-						"1. Rule Purpose":          desc,
-						"2. VPC Network & Prio":    fmt.Sprintf("vpc: %s (Priority: %d, Direction: %s)", net, priority, dir),
-						"3. Allowed Protocols":     portsDesc,
-						"4. Source CIDR Ranges":    srcStr,
-						"5. Target VMs Scope":      tagStr,
-						"6. Rule Enforcement":      map[bool]string{true: "DISABLED (Blocked)", false: "ACTIVE (Enforced)"}[isDisabled],
-						"7. Immediate Block [b]":   blockActionDesc + " (" + blockCmd + ")",
-						"8. Lock to IAP CIDR [f]":  "Restrict 0.0.0.0/0 to Google IAP (35.235.240.0/20): " + fixCmd,
+						"1. Rule Purpose":         desc,
+						"2. VPC Network & Prio":   fmt.Sprintf("vpc: %s (Priority: %d, Direction: %s)", net, priority, dir),
+						"3. Allowed Protocols":    portsDesc,
+						"4. Source CIDR Ranges":   srcStr,
+						"5. Target VMs Scope":     tagStr,
+						"6. Rule Enforcement":     map[bool]string{true: "DISABLED (Blocked)", false: "ACTIVE (Enforced)"}[isDisabled],
+						"7. Immediate Block [b]":  blockActionDesc + " (" + blockCmd + ")",
+						"8. Lock to IAP CIDR [f]": "Restrict 0.0.0.0/0 to Google IAP (35.235.240.0/20): " + fixCmd,
 					},
 					TerraformHCL: buildFirewall1to1Terraform(projectID, fw),
 					BlockCmd:     blockCmd,
@@ -2284,4 +2329,3 @@ func buildFirewall1to1Terraform(projectID string, fw map[string]any) string {
 	sb.WriteString("}")
 	return sb.String()
 }
-

@@ -20,6 +20,7 @@ const (
 	CatVertexAI
 	CatFinOps
 	CatTimeMachine
+	CatCrossCorrelation
 )
 
 type CategoryMeta struct {
@@ -37,10 +38,11 @@ var Categories = []CategoryMeta{
 	{CatGKECompute, "3", "gke", "GKE & Compute VMs", "⎈", "Clusters, VMs, Direct SSH [s] & Remote Command Exec [e]"},
 	{CatStorageSQL, "4", "sql", "Cloud SQL & Storage", "▤", "Run SQL Queries [e], List/Read Bucket Files [e] & Connect [s]"},
 	{CatSecretsEnv, "5", "sec", "Secrets & KMS Vault", "🔑", "Secret Manager Versions, Rotation Policy & Live Unmask [x]"},
-	{CatNetworkVPC, "6", "net", "VPC, NAT & Firewalls", "🌐", "Firewall Rules, Immediate Block [b], IAP Lock [f] & VPCs"},
+	{CatNetworkVPC, "6", "net", "VPC, FW & VPC-SC", "🌐", "Firewall Rules, VPC-SC Perimeters, Block [b] & IAP Lock [f]"},
 	{CatVertexAI, "7", "ai", "Vertex AI & GenAI", "🤖", "Enabled AI APIs, Gemini Token Burn & Model Armor"},
 	{CatFinOps, "8", "cost", "FinOps & Cost Guide", "💸", "Monthly Bill Breakdown, Why It Costs & 1-Key Optimization [f]"},
 	{CatTimeMachine, "9", "diff", "Audit Time-Machine", "⏪", "Who Changed What, Full Audit JSON [e] & Revert Action [r]"},
+	{CatCrossCorrelation, "0", "corr", "Cross-Correlation", "⬡", "Terraform ↔ VPC-SC ↔ IAM ↔ Cost Graph & Toxic Chains"},
 }
 
 type RiskLevel string
@@ -135,10 +137,15 @@ type GCPResource struct {
 	LocalTunnel    string
 	LastExecTitle  string
 	LastExecOutput []string
+	Correlation    *ResourceCorrelation
 }
 
 type ProjectState struct {
 	ProjectID          string
+	ProjectNumber      string
+	ProjectLabels      map[string]string
+	OrgID              string
+	TFDir              string
 	ProjectList        []string
 	Region             string
 	ActiveAccount      string
@@ -154,6 +161,11 @@ type ProjectState struct {
 	ActiveTunnels      map[string]string
 	Resources          []GCPResource
 	AuditTimeline      []AuditDiffEvent
+	VPCSCPerimeters    []VPCSCPerimeter
+	Correlations       map[string]*ResourceCorrelation
+	CorrelationMatrix  []ResourceCorrelation
+	CorrelationSummary CorrelationSummary
+	WriteGate          *WriteGateState
 	LastSync           time.Time
 }
 
